@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    environment:
+      POSTGRES_DB: odoo_agent
+      POSTGRES_USER: rfp_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rfp_local_only_change_me}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Check the always-present maintenance database; the API creates odoo_agent on upgrades.
+      test: ["CMD-SHELL", "pg_isready -U rfp_app -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGDATABASE: odoo_agent
+      PGUSER: rfp_app
+      PGPASSWORD: ${POSTGRES_PASSWORD:-rfp_local_only_change_me}
+      RFP_DATA_DIR: /data
+      RFP_MAX_UPLOAD_MB: 100
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+    volumes:
+      - ./data/uploads:/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://api:8000
+      RFP_MAX_UPLOAD_MB: 100
+    ports:
+      - "${RFP_HOST:-127.0.0.1}:${RFP_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+    name: ai_agents_postgres_data

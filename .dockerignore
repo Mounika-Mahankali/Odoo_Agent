@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+.uv-cache
+__pycache__
+*.py[cod]
+data
+dist
+node_modules
+*.pdf
+*.docx
