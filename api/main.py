@@ -1,4 +1,4 @@
-﻿"""FastAPI service for validated RFP uploads and extraction persistence."""
+"""FastAPI service for validated RFP uploads and extraction persistence."""
 
 from __future__ import annotations
 
@@ -13,17 +13,24 @@ from pathlib import Path
 from typing import Literal
 
 import psycopg
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from openai import OpenAIError
 from pydantic import BaseModel, Field
 
-from api import extraction, requirements_extraction, storage
+from api import embeddings, extraction, requirements_extraction, storage
 
 
 MAX_FILE_MB = int(os.environ.get("RFP_MAX_UPLOAD_MB", "100"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 logger = logging.getLogger(__name__)
+ODOO_EVIDENCE_MIN_SCORE = float(os.environ.get("ODOO_EVIDENCE_MIN_SCORE", "0.35"))
+if not 0.0 <= ODOO_EVIDENCE_MIN_SCORE <= 1.0:
+    raise RuntimeError("ODOO_EVIDENCE_MIN_SCORE must be between 0 and 1.")
+ODOO_SEMANTIC_CANDIDATE_LIMIT = int(os.environ.get("ODOO_SEMANTIC_CANDIDATE_LIMIT", "20"))
+ODOO_KEYWORD_CANDIDATE_LIMIT = int(os.environ.get("ODOO_KEYWORD_CANDIDATE_LIMIT", "20"))
+ODOO_EVIDENCE_RETURN_LIMIT = int(os.environ.get("ODOO_EVIDENCE_RETURN_LIMIT", "5"))
+ODOO_RRF_K = int(os.environ.get("ODOO_RRF_K", "60"))
 
 
 @asynccontextmanager
@@ -36,20 +43,62 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Odoo Pre-Sales RFP API", version="0.2.0", lifespan=lifespan)
 
+_vocabulary: requirements_extraction.Vocabulary | None = None
+
+
+def reference_vocabulary() -> requirements_extraction.Vocabulary:
+    """Ordinary vocabulary learned from the Odoo documentation, used to avoid redacting terms."""
+    global _vocabulary
+    if _vocabulary is None:
+        texts = storage.knowledge_base_texts()
+        vocabulary = requirements_extraction.build_vocabulary(texts)
+        if not texts:
+            # The knowledge base may be loaded later; do not cache an empty vocabulary.
+            return vocabulary
+        _vocabulary = vocabulary
+    return _vocabulary
+
+
+def redact_document(
+    record: dict[str, object], keep_terms: list[str] | None = None
+) -> requirements_extraction.RedactionResult:
+    try:
+        return requirements_extraction.redact_sections(
+            record["sections"], reference_vocabulary(), keep_terms or []
+        )
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail=f"Local redaction is unavailable: {error}") from error
+
 
 class RequirementReviewUpdate(BaseModel):
     id: str
     requirement_text: str = Field(min_length=1, max_length=20_000)
     record_kind: str = Field(min_length=1, max_length=120)
     requirement_type: str | None = Field(default=None, max_length=120)
-    module: str | None = Field(default=None, max_length=120)
+    module: str | None = Field(default=None, max_length=300)
     priority: str | None = Field(default=None, max_length=120)
+    derived_requirement: str | None = Field(default=None, max_length=4_000)
     review_status: Literal["pending_review", "approved", "rejected"]
+
+
+RecordKind = Literal[tuple(requirements_extraction.RECORD_KINDS)]  # type: ignore[valid-type]
+RequirementType = Literal[requirements_extraction.REQUIREMENT_TYPES]  # type: ignore[valid-type]
+
+
+class ManualRequirement(BaseModel):
+    requirement_text: str = Field(min_length=1, max_length=20_000)
+    record_kind: RecordKind
+    requirement_type: RequirementType | None = None
+    module: str | None = Field(default=None, max_length=300)
+    derived_requirement: str | None = Field(default=None, max_length=4_000)
+    source_reference: str = Field(default="Added by consultant", max_length=300)
 
 
 class RequirementExtractionRequest(BaseModel):
     approved_text: str = Field(min_length=1, max_length=2_000_000)
     replace_existing: bool = False
+    # Terms the consultant chose not to mask for this RFP; must match the preview that was approved.
+    keep_terms: list[str] = Field(default_factory=list, max_length=500)
 
 
 class ComparisonItem(BaseModel):
@@ -191,7 +240,51 @@ def read_rfp(document_id: str) -> dict[str, object]:
 def read_requirements(document_id: str) -> dict[str, object]:
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    return {"items": storage.list_requirements(document_id)}
+    items = storage.list_requirements(document_id)
+    metadata = storage.get_extraction_metadata(document_id)
+    replacements = metadata.get("redaction_map") or {}
+    for item in items:
+        # Names restored for local display only; requirement_text stays redacted for LLM steps.
+        item["local_text"] = requirements_extraction.restore_redactions(item["requirement_text"], replacements)
+    kind_counts: dict[str, int] = {}
+    for item in items:
+        kind = item.get("record_kind") or "unclassified"
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    return {
+        "items": items,
+        "kind_counts": kind_counts,
+        "unverified_passages": metadata.get("unverified_passages") or [],
+        "record_kinds": requirements_extraction.RECORD_KINDS,
+        "review_only_kinds": list(requirements_extraction.REVIEW_ONLY_KINDS),
+        "requirement_types": list(requirements_extraction.REQUIREMENT_TYPES),
+        "comparable_kinds": sorted(requirements_extraction.COMPARABLE_KINDS),
+    }
+
+
+@app.post("/api/rfps/{document_id}/requirements/manual", status_code=201)
+def add_manual_requirement(document_id: str, request: ManualRequirement) -> dict[str, object]:
+    """Let a consultant add an item the extraction missed; it is approved by its author."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if request.record_kind == "pain_point" and not (request.derived_requirement or "").strip():
+        raise HTTPException(status_code=422, detail="A pain point needs a derived requirement.")
+    record = storage.add_requirement(document_id, {
+        "id": uuid.uuid4().hex,
+        "source_requirement_id": None,
+        "record_kind": request.record_kind,
+        "requirement_type": request.requirement_type,
+        "module": request.module,
+        "priority": None,
+        "derived_requirement": request.derived_requirement if request.record_kind == "pain_point" else None,
+        "requirement_text": request.requirement_text,
+        "source_context": "",
+        "source_reference": request.source_reference,
+        "source_index": None,
+        "review_flags": ["added manually"],
+        "review_status": "approved",
+        "confidence": 1.0,
+    })
+    return record
 
 
 @app.get("/api/rfps/{document_id}/comparison-items")
@@ -203,43 +296,215 @@ def get_comparison_items(document_id: str) -> dict[str, object]:
 
 @app.post("/api/rfps/{document_id}/comparison-items/prepare")
 def prepare_comparison_items(document_id: str) -> dict[str, object]:
+    """Copy approved requirements and pain points into the Odoo comparison layer (approval gate)."""
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    passages = [item for item in storage.list_requirements(document_id) if item.get("review_status") != "rejected"]
-    if not passages:
-        raise HTTPException(status_code=422, detail="No source passages are available.")
-    # Reuse existing model output. Preparing the comparison layer is a local
-    # projection and must not spend another provider request or alter source text.
+    requirements = storage.list_requirements(document_id)
+    comparable = [
+        item for item in requirements
+        if item.get("record_kind") in requirements_extraction.COMPARABLE_KINDS
+    ]
+    approved = [item for item in comparable if item.get("review_status") == "approved"]
+    if not approved:
+        raise HTTPException(
+            status_code=422,
+            detail="Approve at least one requirement or pain point before comparing with Odoo.",
+        )
+    missing_derived = [
+        item["requirement_id"] for item in approved
+        if item.get("record_kind") == "pain_point" and not (item.get("derived_requirement") or "").strip()
+    ]
+    if missing_derived:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Write a derived requirement for these approved pain points first: {', '.join(missing_derived)}.",
+        )
+    # Local projection only: no provider request, and the source wording is unchanged.
+    # The comparison item reuses the requirement's internal ID so it stays linked across re-runs.
     output = [
         {
-            "id": uuid.uuid4().hex,
+            "id": item["id"],
+            "requirement_id": item["requirement_id"],
             "source_requirement_id": item["requirement_id"],
-            "comparison_text": item["requirement_text"],
-            "comparison_kind": item.get("record_kind") or "unspecified",
+            "comparison_text": (
+                item["derived_requirement"] if item.get("record_kind") == "pain_point" else item["requirement_text"]
+            ),
+            "source_text": item["requirement_text"],
+            "comparison_kind": item["record_kind"],
+            "requirement_type": item.get("requirement_type"),
             "module": item.get("module"),
             "source_reference": item.get("source_reference", "Document"),
             "source_context": item.get("source_context", ""),
-            "source_review_status": item.get("review_status", "pending_review"),
             "comparison_status": "awaiting_knowledge_base",
             "fit_status": None,
             "odoo_evidence": [],
         }
-        for item in passages
+        for item in approved
     ]
     storage.save_comparison_items(document_id, output)
-    return {"items": output, "count": len(output)}
+    return {
+        "items": output,
+        "count": len(output),
+        "awaiting_approval": sum(item.get("review_status", "pending_review") == "pending_review" for item in comparable),
+    }
+
+
+@app.post("/api/rfps/{document_id}/comparison-items/search-odoo")
+def search_odoo_evidence(document_id: str) -> dict[str, object]:
+    """Fuse semantic and keyword Odoo evidence rankings; this is not an AI fit verdict."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    items = storage.list_comparison_items(document_id)
+    if not items:
+        raise HTTPException(status_code=422, detail="Prepare comparison items first.")
+    with storage.connect() as connection:
+        indexed = connection.execute(
+            "SELECT count(*) AS n FROM odoo_doc_chunks WHERE embedding_model = %s",
+            (embeddings.MODEL_ID,),
+        ).fetchone()["n"]
+    if not indexed:
+        raise HTTPException(status_code=409, detail=f"Odoo documentation embeddings for {embeddings.MODEL_ID} are not prepared yet. Run `docker compose exec api python -m api.odoo_docs_embed` after setting its API key.")
+
+    try:
+        query_vectors = embeddings.embed_texts(
+            [item["comparison_text"] for item in items], input_type="search_query"
+        )
+    except embeddings.EmbeddingConfigurationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except embeddings.EmbeddingProviderError as error:
+        logger.warning("Hosted embedding request failed: %s", error)
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    results = []
+    try:
+        with storage.connect() as connection:
+            for item, query_vector in zip(items, query_vectors):
+                rows = connection.execute(
+                    """WITH query_input AS (
+                           SELECT %s::vector AS query_vector,
+                                  query_terms,
+                                  (SELECT to_tsquery('simple', string_agg(quote_literal(term), ' | '))
+                                   FROM unnest(query_terms) AS lexemes(term)) AS keyword_query
+                           FROM (SELECT tsvector_to_array(to_tsvector('english', %s)) AS query_terms) terms
+                       ), semantic_hits AS (
+                           SELECT c.chunk_id,
+                                  row_number() OVER (ORDER BY c.embedding <=> q.query_vector) AS semantic_rank,
+                                  1 - (c.embedding <=> q.query_vector) AS semantic_score
+                           FROM odoo_doc_chunks c CROSS JOIN query_input q
+                           WHERE c.embedding_model = %s
+                           ORDER BY c.embedding <=> q.query_vector
+                           LIMIT %s
+                       ), keyword_hits AS (
+                           SELECT c.chunk_id, matched.matching_terms,
+                                  matched.matching_terms::float / cardinality(q.query_terms) AS keyword_overlap,
+                                  row_number() OVER (
+                                      ORDER BY matched.matching_terms DESC,
+                                               ts_rank_cd(c.search_vector, q.keyword_query) DESC, c.chunk_id
+                                  ) AS keyword_rank,
+                                  ts_rank_cd(c.search_vector, q.keyword_query) AS keyword_score
+                           FROM odoo_doc_chunks c CROSS JOIN query_input q
+                           CROSS JOIN LATERAL (
+                               SELECT cardinality(ARRAY(
+                                   SELECT term FROM unnest(q.query_terms) AS query_lexemes(term)
+                                   INTERSECT
+                                   SELECT term FROM unnest(tsvector_to_array(c.search_vector)) AS chunk_lexemes(term)
+                               )) AS matching_terms
+                           ) matched
+                           WHERE q.keyword_query IS NOT NULL
+                             AND c.search_vector @@ q.keyword_query
+                             AND cardinality(q.query_terms) > 0
+                             AND matched.matching_terms >= CASE
+                                   WHEN cardinality(q.query_terms) <= 2 THEN 1
+                                   ELSE 2
+                                 END
+                           ORDER BY matched.matching_terms DESC,
+                                    ts_rank_cd(c.search_vector, q.keyword_query) DESC, c.chunk_id
+                           LIMIT %s
+                       ), semantic_best AS (
+                           SELECT max(semantic_score) AS best_semantic_score FROM semantic_hits
+                       )
+                       SELECT c.chunk_id, p.title, p.source_url, c.heading_path, c.content,
+                              s.semantic_rank, s.semantic_score,
+                              k.keyword_rank, k.keyword_score, k.matching_terms, k.keyword_overlap,
+                              sb.best_semantic_score,
+                              COALESCE(1.0 / (%s + s.semantic_rank), 0.0)
+                                + COALESCE(1.0 / (%s + k.keyword_rank), 0.0) AS rrf_score
+                       FROM odoo_doc_chunks c
+                       JOIN odoo_doc_pages p USING(page_id)
+                       CROSS JOIN semantic_best sb
+                       LEFT JOIN semantic_hits s USING(chunk_id)
+                       LEFT JOIN keyword_hits k USING(chunk_id)
+                       WHERE s.chunk_id IS NOT NULL OR k.chunk_id IS NOT NULL
+                       ORDER BY rrf_score DESC, COALESCE(s.semantic_score, 0.0) DESC
+                       LIMIT %s""",
+                    (embeddings.vector_literal(query_vector), item["comparison_text"],
+                     embeddings.MODEL_ID, ODOO_SEMANTIC_CANDIDATE_LIMIT,
+                     ODOO_KEYWORD_CANDIDATE_LIMIT, ODOO_RRF_K, ODOO_RRF_K,
+                     ODOO_EVIDENCE_RETURN_LIMIT),
+                ).fetchall()
+                evidence = [{
+                    "chunk_id": row["chunk_id"],
+                    "title": row["title"],
+                    "source_url": row["source_url"],
+                    "heading_path": row["heading_path"],
+                    "excerpt": row["content"],
+                    "semantic_rank": int(row["semantic_rank"]) if row["semantic_rank"] is not None else None,
+                    "semantic_score": float(row["semantic_score"]) if row["semantic_score"] is not None else None,
+                    "keyword_rank": int(row["keyword_rank"]) if row["keyword_rank"] is not None else None,
+                    "keyword_score": float(row["keyword_score"]) if row["keyword_score"] is not None else None,
+                    "keyword_matching_terms": int(row["matching_terms"]) if row["matching_terms"] is not None else None,
+                    "keyword_overlap": float(row["keyword_overlap"]) if row["keyword_overlap"] is not None else None,
+                    "rrf_score": float(row["rrf_score"]),
+                } for row in rows]
+                item["odoo_evidence"] = evidence
+                best_score = float(rows[0]["best_semantic_score"]) if rows and rows[0]["best_semantic_score"] is not None else None
+                top_fused_semantic_score = evidence[0]["semantic_score"] if evidence else None
+                item["best_semantic_score"] = best_score
+                item["top_fused_semantic_score"] = top_fused_semantic_score
+                item["comparison_status"] = (
+                    "retrieval_candidate"
+                    if top_fused_semantic_score is not None and top_fused_semantic_score >= ODOO_EVIDENCE_MIN_SCORE
+                    else "weak_retrieval_similarity" if top_fused_semantic_score is not None
+                    else "keyword_only_match" if evidence
+                    else "no_retrieved_match"
+                )
+                # Retrieval finds related documentation; a future comparison step assesses fit.
+                item["fit_status"] = None
+                results.append(item)
+    except psycopg.Error as error:
+        raise HTTPException(status_code=503, detail="Odoo documentation search index is unavailable. Run the documentation ingest step.") from error
+    storage.save_comparison_results(document_id, results)
+    candidate_count = sum(item["comparison_status"] == "retrieval_candidate" for item in results)
+    return {
+        "items": results,
+        "count": len(results),
+        "retrieval_candidate_count": candidate_count,
+        "weak_retrieval_count": sum(item["comparison_status"] == "weak_retrieval_similarity" for item in results),
+        "keyword_only_count": sum(item["comparison_status"] == "keyword_only_match" for item in results),
+        "no_retrieved_match_count": sum(item["comparison_status"] == "no_retrieved_match" for item in results),
+        "similarity_threshold": ODOO_EVIDENCE_MIN_SCORE,
+        "status_basis": "top_fused_passage_semantic_score",
+    }
 
 
 @app.get("/api/rfps/{document_id}/requirements/redacted-preview")
-def redacted_requirements_preview(document_id: str) -> dict[str, object]:
+def redacted_requirements_preview(
+    document_id: str, keep: list[str] = Query(default_factory=list)
+) -> dict[str, object]:
     record = storage.get_document(document_id)
     if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
-    try:
-        redacted_text, blocks = requirements_extraction.redact_sections(record["sections"])
-    except (OSError, ValueError) as error:
-        raise HTTPException(status_code=503, detail=f"Local redaction is unavailable: {error}") from error
-    return {"redacted_text": redacted_text, "source_blocks": len(blocks)}
+    redaction = redact_document(record, keep)
+    return {
+        "redacted_text": redaction.text,
+        "source_blocks": len(redaction.blocks),
+        # Shown only in the local UI so the consultant can check what is masked and what is kept.
+        "redactions": [
+            {"placeholder": placeholder, "original": original}
+            for placeholder, original in redaction.replacements.items()
+        ],
+        "kept_terms": redaction.kept_terms,
+    }
 
 
 @app.get("/api/rfps/{document_id}/requirements/source-check")
@@ -248,10 +513,8 @@ def check_requirement_sources(document_id: str) -> dict[str, object]:
     record = storage.get_document(document_id)
     if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
-    try:
-        _preview, source_blocks = requirements_extraction.redact_sections(record["sections"])
-    except (OSError, ValueError) as error:
-        raise HTTPException(status_code=503, detail=f"Local redaction is unavailable: {error}") from error
+    keep_terms = storage.get_extraction_metadata(document_id).get("keep_terms") or []
+    source_blocks = redact_document(record, keep_terms).blocks
     by_index = {int(block["source_index"]): block for block in source_blocks}
     results = []
     for item in storage.list_requirements(document_id):
@@ -285,12 +548,12 @@ def extract_requirements(
             detail="Groq is not configured. Add GROQ_API_KEY to the local .env file and recreate the API container.",
         )
 
+    redaction = redact_document(record, request.keep_terms)
     try:
-        _redacted_text, canonical_blocks = requirements_extraction.redact_sections(record["sections"])
         redacted_blocks = requirements_extraction.parse_approved_preview(
-            request.approved_text, canonical_blocks
+            request.approved_text, redaction.blocks
         )
-        candidates, unverified_count = requirements_extraction.extract_requirement_candidates(
+        candidates, unverified = requirements_extraction.extract_requirement_candidates(
             redacted_blocks,
             api_key=api_key,
             model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
@@ -317,47 +580,53 @@ def extract_requirements(
         raise HTTPException(status_code=503, detail="The local redaction model is unavailable.") from error
 
     if not candidates:
-        if unverified_count:
+        if unverified:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Groq returned {unverified_count} candidate(s), but none could be verified against "
+                    f"Groq returned {len(unverified)} candidate(s), but none could be verified against "
                     "the RFP wording. Check the redacted preview and try again."
                 ),
             )
         raise HTTPException(status_code=422, detail="No requirement candidates were found in this RFP.")
 
-    records = []
-    for sequence, candidate in enumerate(candidates, start=1):
-        records.append(
-            {
-                "id": uuid.uuid4().hex,
-                "requirement_id": f"REQ-{sequence:03d}",
-                "source_requirement_id": candidate.source_requirement_id,
-                "record_kind": candidate.record_kind,
-                "requirement_type": candidate.requirement_type,
-                "module": candidate.module,
-                "priority": candidate.priority,
-                "requirement_text": candidate.requirement_text,
-                "source_context": candidate.source_context,
-                "source_reference": candidate.source_reference,
-                "source_index": candidate.source_index,
-                "review_flags": candidate.review_flags,
-                "review_status": "pending_review",
-                "confidence": candidate.confidence,
-            }
-        )
+    # Candidates arrive in document order, so REQ numbers follow the RFP's own reading order.
+    records = [
+        {
+            "id": uuid.uuid4().hex,
+            "requirement_id": f"REQ-{sequence:03d}",
+            "source_requirement_id": candidate.source_requirement_id,
+            "record_kind": candidate.record_kind,
+            "requirement_type": candidate.requirement_type,
+            "module": candidate.module,
+            "priority": candidate.priority,
+            "derived_requirement": candidate.derived_requirement,
+            "requirement_text": candidate.requirement_text,
+            "source_context": candidate.source_context,
+            "source_reference": candidate.source_reference,
+            "source_index": candidate.source_index,
+            "review_flags": candidate.review_flags,
+            "review_status": "pending_review",
+            "confidence": candidate.confidence,
+        }
+        for sequence, candidate in enumerate(candidates, start=1)
+    ]
 
     try:
         storage.insert_requirements(
-            document_id, os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"), records
+            document_id,
+            os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            records,
+            redaction_map=redaction.replacements,
+            unverified_passages=unverified,
+            keep_terms=request.keep_terms,
         )
     except psycopg.Error as error:
         raise HTTPException(status_code=500, detail="Could not save extracted requirement candidates.") from error
     return {
         "created": True,
         "items": storage.list_requirements(document_id),
-        "unverified_count": unverified_count,
+        "unverified_count": len(unverified),
     }
 
 

@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
@@ -32,8 +32,23 @@ services:
       RFP_MAX_UPLOAD_MB: 100
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_BATCH_DELAY_SECONDS: ${GROQ_BATCH_DELAY_SECONDS:-20}
+      RFP_EXTRACTION_CHUNK_CHARS: ${RFP_EXTRACTION_CHUNK_CHARS:-2800}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-cohere}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      COHERE_EMBEDDING_MODEL: ${COHERE_EMBEDDING_MODEL:-embed-english-light-v3.0}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-64}
+      COHERE_TOKEN_BUDGET_PER_MINUTE: ${COHERE_TOKEN_BUDGET_PER_MINUTE:-80000}
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_EMBEDDING_MODEL: ${HF_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      ODOO_EVIDENCE_MIN_SCORE: ${ODOO_EVIDENCE_MIN_SCORE:-0.35}
+      ODOO_SEMANTIC_CANDIDATE_LIMIT: ${ODOO_SEMANTIC_CANDIDATE_LIMIT:-20}
+      ODOO_KEYWORD_CANDIDATE_LIMIT: ${ODOO_KEYWORD_CANDIDATE_LIMIT:-20}
+      ODOO_EVIDENCE_RETURN_LIMIT: ${ODOO_EVIDENCE_RETURN_LIMIT:-5}
+      ODOO_RRF_K: ${ODOO_RRF_K:-60}
     volumes:
       - ./data/uploads:/data/uploads
+      - ./data/knowledge_base:/data/knowledge_base
     depends_on:
       db:
         condition: service_healthy

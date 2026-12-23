@@ -94,6 +94,14 @@ def initialize_database() -> None:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )"""
         )
+        # Placeholder -> original name map from local redaction (never sent to the LLM), and
+        # model output that could not be found verbatim in the RFP, kept for consultant review.
+        connection.execute(
+            """ALTER TABLE rfp_requirement_extractions
+               ADD COLUMN IF NOT EXISTS redaction_map JSONB NOT NULL DEFAULT '{}'::jsonb,
+               ADD COLUMN IF NOT EXISTS unverified_passages JSONB NOT NULL DEFAULT '[]'::jsonb,
+               ADD COLUMN IF NOT EXISTS keep_terms JSONB NOT NULL DEFAULT '[]'::jsonb"""
+        )
         connection.execute(
             """CREATE TABLE IF NOT EXISTS rfp_comparison_items (
                 id TEXT PRIMARY KEY,
@@ -365,16 +373,77 @@ def list_requirements(rfp_id: str) -> list[dict[str, Any]]:
         ]
 
 
-def insert_requirements(rfp_id: str, model: str, candidates: list[dict[str, Any]]) -> int:
+def insert_requirements(
+    rfp_id: str,
+    model: str,
+    candidates: list[dict[str, Any]],
+    *,
+    redaction_map: dict[str, str] | None = None,
+    unverified_passages: list[str] | None = None,
+    keep_terms: list[str] | None = None,
+) -> int:
     with connect() as connection:
         connection.execute(
-            """INSERT INTO rfp_requirement_extractions (id, rfp_id, extraction_model, requirements)
-               VALUES (%s, %s, %s, %s::jsonb)
+            """INSERT INTO rfp_requirement_extractions
+                   (id, rfp_id, extraction_model, requirements, redaction_map, unverified_passages, keep_terms)
+               VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
                ON CONFLICT (rfp_id) DO UPDATE SET extraction_model = EXCLUDED.extraction_model,
-                   requirements = EXCLUDED.requirements, updated_at = NOW()""",
-            (uuid_hex(), rfp_id, model, json.dumps(candidates, ensure_ascii=False)),
+                   requirements = EXCLUDED.requirements, redaction_map = EXCLUDED.redaction_map,
+                   unverified_passages = EXCLUDED.unverified_passages, keep_terms = EXCLUDED.keep_terms,
+                   updated_at = NOW()""",
+            (
+                uuid_hex(), rfp_id, model, json.dumps(candidates, ensure_ascii=False),
+                json.dumps(redaction_map or {}, ensure_ascii=False),
+                json.dumps(unverified_passages or [], ensure_ascii=False),
+                json.dumps(keep_terms or [], ensure_ascii=False),
+            ),
         )
     return len(candidates)
+
+
+def knowledge_base_texts() -> list[str]:
+    """All indexed Odoo documentation chunk text, or [] when the knowledge base is not loaded."""
+    try:
+        with connect() as connection:
+            rows = connection.execute("SELECT content FROM odoo_doc_chunks").fetchall()
+    except psycopg.errors.UndefinedTable:
+        return []
+    return [row["content"] for row in rows]
+
+
+def get_extraction_metadata(rfp_id: str) -> dict[str, Any]:
+    """Local-only extraction details: the redaction map and unverifiable model output."""
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT redaction_map, unverified_passages, keep_terms FROM rfp_requirement_extractions "
+            "WHERE rfp_id = %s",
+            (rfp_id,),
+        ).fetchone()
+    return dict(row) if row else {"redaction_map": {}, "unverified_passages": [], "keep_terms": []}
+
+
+def add_requirement(rfp_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Append a consultant-entered item with the next free REQ number."""
+    with connect() as connection:
+        bundle = connection.execute(
+            "SELECT requirements FROM rfp_requirement_extractions WHERE rfp_id = %s FOR UPDATE",
+            (rfp_id,),
+        ).fetchone()
+        requirements = bundle["requirements"] if bundle else []
+        numbers = [
+            int(str(item["requirement_id"]).split("-")[-1])
+            for item in requirements
+            if str(item.get("requirement_id", "")).split("-")[-1].isdigit()
+        ]
+        record = {**record, "requirement_id": f"REQ-{max(numbers, default=0) + 1:03d}"}
+        requirements.append(record)
+        connection.execute(
+            """INSERT INTO rfp_requirement_extractions (id, rfp_id, extraction_model, requirements)
+               VALUES (%s, %s, 'manual', %s::jsonb)
+               ON CONFLICT (rfp_id) DO UPDATE SET requirements = EXCLUDED.requirements, updated_at = NOW()""",
+            (uuid_hex(), rfp_id, json.dumps(requirements, ensure_ascii=False)),
+        )
+    return record
 
 
 def save_comparison_items(rfp_id: str, items: list[dict[str, Any]]) -> int:
@@ -390,8 +459,23 @@ def save_comparison_items(rfp_id: str, items: list[dict[str, Any]]) -> int:
 
 def list_comparison_items(rfp_id: str) -> list[dict[str, Any]]:
     with connect() as connection:
-        rows = connection.execute("SELECT item FROM rfp_comparison_items WHERE rfp_id = %s ORDER BY created_at, id", (rfp_id,)).fetchall()
+        # Items are saved in one transaction, so created_at ties; order by requirement ID instead.
+        rows = connection.execute(
+            "SELECT item FROM rfp_comparison_items WHERE rfp_id = %s "
+            "ORDER BY created_at, item->>'requirement_id', id",
+            (rfp_id,),
+        ).fetchall()
     return [row["item"] for row in rows]
+
+
+def save_comparison_results(rfp_id: str, results: list[dict[str, Any]]) -> int:
+    with connect() as connection:
+        for item in results:
+            connection.execute(
+                "UPDATE rfp_comparison_items SET item = %s::jsonb WHERE rfp_id = %s AND id = %s",
+                (json.dumps(item, ensure_ascii=False), rfp_id, item["id"]),
+            )
+    return len(results)
 
 
 def save_requirement_reviews(rfp_id: str, updates: list[dict[str, Any]]) -> int:
@@ -418,6 +502,7 @@ def save_requirement_reviews(rfp_id: str, updates: list[dict[str, Any]]) -> int:
                 requirement_type=update.get("requirement_type"),
                 module=update.get("module"),
                 priority=update.get("priority"),
+                derived_requirement=update.get("derived_requirement"),
                 review_status=update["review_status"],
             )
             matched.add(update["id"])
