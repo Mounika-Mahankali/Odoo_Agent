@@ -112,6 +112,71 @@ def initialize_database() -> None:
                 UNIQUE (rfp_id, id)
             )"""
         )
+        # Localisation countries used to filter Odoo documentation; NULL until detected or set.
+        connection.execute("ALTER TABLE rfp_documents ADD COLUMN IF NOT EXISTS client_countries JSONB")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS rfp_jobs (
+                id TEXT PRIMARY KEY,
+                rfp_id TEXT NOT NULL REFERENCES rfp_documents(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+                progress INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL DEFAULT '',
+                result JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"""
+        )
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_rfp_jobs_rfp_kind ON rfp_jobs (rfp_id, kind, created_at DESC)")
+        # Per-RFP estimate settings (allowances, hours per day, app overrides), app base-setup estimates
+        # and the client questions merged by topic.
+        connection.execute(
+            """ALTER TABLE rfp_documents
+               ADD COLUMN IF NOT EXISTS estimate_settings JSONB,
+               ADD COLUMN IF NOT EXISTS app_setup_estimate JSONB,
+               ADD COLUMN IF NOT EXISTS client_questions JSONB"""
+        )
+        # Estimates a consultant approved. They calibrate later estimates, so they outlive the RFP
+        # (the requirement text is the redacted wording sent to the LLM).
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS effort_history (
+                id TEXT PRIMARY KEY,
+                rfp_id TEXT REFERENCES rfp_documents(id) ON DELETE SET NULL,
+                requirement_text TEXT NOT NULL,
+                fit TEXT NOT NULL,
+                apps JSONB NOT NULL DEFAULT '[]'::jsonb,
+                tasks JSONB NOT NULL DEFAULT '[]'::jsonb,
+                model_hours DOUBLE PRECISION NOT NULL,
+                approved_hours DOUBLE PRECISION NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                search_vector TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', requirement_text)) STORED
+            )"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_effort_history_search ON effort_history USING GIN (search_vector)"
+        )
+        # Proposal drafting: per-RFP settings and the last draft's outline, texts and files;
+        # plus the company library the team maintains once and every proposal reuses.
+        connection.execute(
+            """ALTER TABLE rfp_documents
+               ADD COLUMN IF NOT EXISTS proposal_settings JSONB,
+               ADD COLUMN IF NOT EXISTS proposal_state JSONB"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS proposal_library (
+                key TEXT PRIMARY KEY,
+                content TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"""
+        )
+        # Background jobs run inside the API process; any left running were cut off by a restart.
+        connection.execute(
+            """UPDATE rfp_jobs SET status = 'failed', message = 'Interrupted by an API restart. Start it again.',
+                   updated_at = NOW()
+               WHERE status IN ('queued', 'running')"""
+        )
         migrate_requirement_rows_to_bundles(connection)
     migrate_legacy_postgres()
 
@@ -314,6 +379,65 @@ def get_document(document_id: str) -> dict[str, Any] | None:
         ).fetchone()
 
 
+def set_client_countries(document_id: str, countries: list[str]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET client_countries = %s::jsonb WHERE id = %s",
+            (json.dumps(countries), document_id),
+        )
+
+
+def start_job(rfp_id: str, kind: str, total: int) -> tuple[dict[str, Any], bool]:
+    """Create a queued job, or return the one already active for this RFP and kind."""
+    with connect() as connection:
+        # Serialise job creation per RFP so two clicks cannot start the same work twice.
+        connection.execute("SELECT id FROM rfp_documents WHERE id = %s FOR UPDATE", (rfp_id,))
+        active = connection.execute(
+            """SELECT * FROM rfp_jobs WHERE rfp_id = %s AND kind = %s AND status IN ('queued', 'running')
+               ORDER BY created_at DESC LIMIT 1""",
+            (rfp_id, kind),
+        ).fetchone()
+        if active:
+            return dict(active), False
+        job = connection.execute(
+            """INSERT INTO rfp_jobs (id, rfp_id, kind, status, total) VALUES (%s, %s, %s, 'queued', %s)
+               RETURNING *""",
+            (uuid_hex(), rfp_id, kind, total),
+        ).fetchone()
+    return dict(job), True
+
+
+def update_job(job_id: str, **fields: Any) -> None:
+    allowed = {"status", "progress", "total", "message", "result"}
+    assignments = []
+    values: list[Any] = []
+    for name, value in fields.items():
+        if name not in allowed:
+            raise ValueError(f"Unknown job field: {name}")
+        assignments.append(f"{name} = %s::jsonb" if name == "result" else f"{name} = %s")
+        values.append(json.dumps(value, ensure_ascii=False) if name == "result" else value)
+    with connect() as connection:
+        connection.execute(
+            f"UPDATE rfp_jobs SET {', '.join(assignments)}, updated_at = NOW() WHERE id = %s",
+            (*values, job_id),
+        )
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM rfp_jobs WHERE id = %s", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def latest_job(rfp_id: str, kind: str) -> dict[str, Any] | None:
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT * FROM rfp_jobs WHERE rfp_id = %s AND kind = %s ORDER BY created_at DESC LIMIT 1",
+            (rfp_id, kind),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def migrate_requirement_rows_to_bundles(connection: psycopg.Connection) -> None:
     """Move legacy per-requirement rows into one JSONB bundle per RFP, then remove the old table."""
     legacy_exists = connection.execute(
@@ -513,3 +637,113 @@ def save_requirement_reviews(rfp_id: str, updates: list[dict[str, Any]]) -> int:
             (json.dumps(requirements, ensure_ascii=False), rfp_id),
         )
     return len(matched)
+
+
+def set_estimate_settings(document_id: str, settings: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET estimate_settings = %s::jsonb WHERE id = %s",
+            (json.dumps(settings), document_id),
+        )
+
+
+def set_app_setup_estimate(document_id: str, estimate: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET app_setup_estimate = %s::jsonb WHERE id = %s",
+            (json.dumps(estimate, ensure_ascii=False), document_id),
+        )
+
+
+def set_client_questions(document_id: str, questions: dict[str, Any]) -> None:
+    """Client questions merged into a short list by topic, with the key of the questions they came from."""
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET client_questions = %s::jsonb WHERE id = %s",
+            (json.dumps(questions, ensure_ascii=False), document_id),
+        )
+
+
+def save_effort_history(record: dict[str, Any]) -> None:
+    """Insert or replace the approved estimate of one requirement."""
+    with connect() as connection:
+        connection.execute(
+            """INSERT INTO effort_history (id, rfp_id, requirement_text, fit, apps, tasks, model_hours,
+                                           approved_hours, note, approved_at)
+               VALUES (%(id)s, %(rfp_id)s, %(requirement_text)s, %(fit)s, %(apps)s::jsonb, %(tasks)s::jsonb,
+                       %(model_hours)s, %(approved_hours)s, %(note)s, NOW())
+               ON CONFLICT (id) DO UPDATE SET
+                   rfp_id = EXCLUDED.rfp_id, requirement_text = EXCLUDED.requirement_text, fit = EXCLUDED.fit,
+                   apps = EXCLUDED.apps, tasks = EXCLUDED.tasks, model_hours = EXCLUDED.model_hours,
+                   approved_hours = EXCLUDED.approved_hours, note = EXCLUDED.note, approved_at = NOW()""",
+            {**record, "apps": json.dumps(record["apps"]), "tasks": json.dumps(record["tasks"], ensure_ascii=False)},
+        )
+
+
+def delete_effort_history(ids: list[str]) -> None:
+    if not ids:
+        return
+    with connect() as connection:
+        connection.execute("DELETE FROM effort_history WHERE id = ANY(%s)", (ids,))
+
+
+def similar_effort_history(text: str, fit: str, exclude_rfp_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Approved estimates from other RFPs sharing at least two terms with the text; same fit first."""
+    with connect() as connection:
+        return connection.execute(
+            """WITH q AS (
+                   SELECT terms,
+                          (SELECT to_tsquery('simple', string_agg(quote_literal(term), ' | '))
+                           FROM unnest(terms) AS t(term)) AS query
+                   FROM (SELECT tsvector_to_array(to_tsvector('english', %(text)s)) AS terms) source
+               )
+               SELECT h.id, h.requirement_text, h.fit, h.apps, h.tasks, h.model_hours, h.approved_hours,
+                      ts_rank_cd(h.search_vector, q.query) AS score
+               FROM effort_history h CROSS JOIN q
+               WHERE cardinality(q.terms) > 0
+                 AND h.search_vector @@ q.query
+                 AND h.rfp_id IS DISTINCT FROM %(rfp)s
+                 AND cardinality(ARRAY(
+                       SELECT unnest(tsvector_to_array(h.search_vector)) INTERSECT SELECT unnest(q.terms)
+                     )) >= LEAST(2, cardinality(q.terms))
+               ORDER BY (h.fit = %(fit)s) DESC, score DESC
+               LIMIT %(limit)s""",
+            {"text": text, "fit": fit, "rfp": exclude_rfp_id, "limit": limit},
+        ).fetchall()
+
+
+def effort_history_count() -> int:
+    with connect() as connection:
+        return int(connection.execute("SELECT count(*) AS n FROM effort_history").fetchone()["n"])
+
+
+def set_proposal_settings(document_id: str, settings: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET proposal_settings = %s::jsonb WHERE id = %s",
+            (json.dumps(settings, ensure_ascii=False), document_id),
+        )
+
+
+def set_proposal_state(document_id: str, state: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET proposal_state = %s::jsonb WHERE id = %s",
+            (json.dumps(state, ensure_ascii=False), document_id),
+        )
+
+
+def get_library() -> dict[str, str]:
+    with connect() as connection:
+        rows = connection.execute("SELECT key, content FROM proposal_library").fetchall()
+    return {row["key"]: row["content"] for row in rows}
+
+
+def save_library(entries: dict[str, str]) -> None:
+    with connect() as connection:
+        for key, content in entries.items():
+            connection.execute(
+                """INSERT INTO proposal_library (key, content, updated_at) VALUES (%s, %s, NOW())
+                   ON CONFLICT (key) DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()""",
+                (key, content),
+            )

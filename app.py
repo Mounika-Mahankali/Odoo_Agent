@@ -1,6 +1,8 @@
-﻿"""Streamlit UI for the RFP intake API."""
+"""Streamlit UI for the RFP intake API."""
 
 import hashlib
+import math
+import re
 import os
 
 import requests
@@ -288,7 +290,218 @@ def render_missed_items(document_id: str, payload: dict) -> None:
                     st.error(f"Could not add the item: {error}")
 
 
-def render_comparison(document_id: str) -> None:
+STATUS_LABELS = {
+    "strong_match": "Strong match",
+    "possible_match": "Possible match",
+    "weak_match": "Weak match",
+    "no_match": "No match",
+}
+
+
+def render_search_settings(document_id: str) -> None:
+    try:
+        response = requests.get(f"{API_URL}/api/rfps/{document_id}/search-settings", timeout=30)
+        response.raise_for_status()
+        settings = response.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load search settings: {error}")
+        return
+    if settings["embedded_chunks"] < settings["total_chunks"]:
+        st.warning(
+            f"The documentation index is incomplete: {settings['embedded_chunks']:,} of "
+            f"{settings['total_chunks']:,} passages have embeddings. Semantic search only covers those until "
+            "`python -m api.odoo_docs_embed` finishes."
+        )
+    notes = []
+    if not settings["rewrite_enabled"]:
+        notes.append("query rewriting is off (no GROQ_API_KEY)")
+    if not settings["rerank_enabled"]:
+        notes.append("reranking is off (no COHERE_API_KEY)")
+    if notes:
+        st.caption("Note: " + "; ".join(notes) + ".")
+
+    detected = ", ".join(settings["detected"]) or "none"
+    countries = st.multiselect(
+        "Client countries for localisation docs",
+        settings["available"],
+        default=settings["countries"],
+        key=f"countries-{document_id}",
+        help="Country-specific pages (tax, payroll, e-invoicing) are only searched for these countries. "
+             f"Detected from the RFP text: {detected}.",
+    )
+    if sorted(countries) != sorted(settings["countries"]) or not settings["saved"]:
+        if st.button("Save countries", key=f"save-countries-{document_id}"):
+            saved = requests.put(
+                f"{API_URL}/api/rfps/{document_id}/search-settings", json={"countries": countries}, timeout=15
+            )
+            if saved.status_code >= 400:
+                st.error(error_detail(saved, "Could not save the countries."))
+            else:
+                st.rerun()
+
+
+JOB_LABELS = {"odoo_search": "search", "odoo_classify": "classification", "effort_estimate": "estimate",
+              "proposal": "proposal draft"}
+FIT_LABELS = {
+    "standard": "Standard",
+    "configuration": "Configuration",
+    "partial": "Partial fit",
+    "custom": "Custom development",
+    "third_party": "Third-party",
+    "not_software": "Not software",
+    "needs_review": "Needs review",
+}
+
+
+def start_job(document_id: str, path: str, kind: str, redo_all: bool, **params: str) -> None:
+    try:
+        started = requests.post(
+            f"{API_URL}/api/rfps/{document_id}/comparison-items/{path}",
+            params={"all": "true" if redo_all else "false", **params},
+            timeout=30,
+        )
+    except requests.RequestException as error:
+        st.error(f"Could not start the {JOB_LABELS[kind]}: {error}")
+        return
+    if started.status_code >= 400:
+        st.error(error_detail(started, f"Could not start the {JOB_LABELS[kind]}."))
+        return
+    job = started.json()
+    st.session_state[f"job-seen-{document_id}-{kind}"] = job["id"]
+    if not job["created"]:
+        st.info(f"A {JOB_LABELS[kind]} is already running for this RFP.")
+
+
+@st.fragment(run_every=3)
+def render_job(document_id: str, kind: str) -> None:
+    """Poll the latest job of this kind; refresh the whole page once when it finishes."""
+    try:
+        job = requests.get(
+            f"{API_URL}/api/rfps/{document_id}/jobs/latest", params={"kind": kind}, timeout=10
+        ).json()
+    except (requests.RequestException, ValueError):
+        return
+    if not job:
+        return
+    label = JOB_LABELS[kind]
+    seen_key = f"job-seen-{document_id}-{kind}"
+    if job["status"] in ("queued", "running"):
+        st.session_state[seen_key] = job["id"]
+        total = max(job["total"], 1)
+        st.progress(min(job["progress"] / total, 1.0), text=job["message"] or "Working\u2026")
+        return
+    if st.session_state.get(seen_key) == job["id"]:
+        # The job finished while this page was open: reload results once.
+        st.session_state.pop(seen_key)
+        st.rerun(scope="app")
+    if job["status"] == "failed":
+        st.error(f"Last {label} failed: {job['message']}")
+        return
+    result = job.get("result") or {}
+    finished = job["updated_at"][:16].replace("T", " ")
+    if kind == "odoo_search":
+        counts = result.get("status_counts") or {}
+        summary = ", ".join(f"{STATUS_LABELS.get(key, key)}: {count}" for key, count in counts.items())
+        st.caption(
+            f"Last search finished {finished} UTC for {job['total']} item(s). {summary or 'Nothing new to search.'} "
+            f"Countries: {', '.join(result.get('countries') or []) or 'none'}."
+        )
+    elif kind == "proposal":
+        st.caption(
+            f"Last draft finished {finished} UTC: {result.get('sections', 0)} section(s), "
+            f"{result.get('written', 0)} written now, {result.get('reused', 0)} reused unchanged, "
+            f"{result.get('review_notes', 0)} review note(s). Outline from "
+            f"{'the RFP' if result.get('outline_source') == 'rfp' else 'the standard template'}."
+        )
+    elif kind == "effort_estimate":
+        parts = []
+        if result.get("part", "all") == "all":
+            parts.append(f"{result.get('estimated', 0)} item(s) estimated, {result.get('flagged', 0)} flagged, "
+                         f"{result.get('with_references', 0)} with past approved references.")
+        if result.get("goals"):
+            parts.append(f"{result['goals']} read as business goals rather than work; see their flags.")
+        redone = result.get("app_setup_redone")
+        if redone:
+            # Older jobs stored True instead of a count.
+            parts.append(f"Base setup estimated for {result.get('apps', 0) if redone is True else redone} app(s).")
+        if result.get("apps_missing"):
+            parts.append(f"{result['apps_missing']} app(s) still have no base-setup estimate.")
+        if result.get("questions") is not None:
+            parts.append(f"{result.get('questions_from', 0)} client question(s) merged into {result['questions']}.")
+        st.caption(f"Last estimate run finished {finished} UTC: " + (" ".join(parts) or "nothing needed redoing."))
+    else:
+        counts = result.get("fit_counts") or {}
+        summary = ", ".join(f"{FIT_LABELS.get(key, key)}: {count}" for key, count in counts.items())
+        st.caption(
+            f"Last classification finished {finished} UTC for {job['total']} item(s). "
+            f"{summary or 'Nothing new to classify.'} "
+            f"{result.get('downgraded', 0)} verdict(s) were downgraded to Needs review for lack of a verifiable quote."
+        )
+    for note in result.get("notes") or []:
+        st.caption(note)
+
+
+def short_title(title: str) -> str:
+    """Drop the documentation suffix, e.g. " \u2014 Odoo 20.0 documentation"."""
+    return re.sub(r"\s+\u2014\s+Odoo\s+[\w.]+\s+documentation$", "", title or "")
+
+
+def render_evidence(document_id: str, items: list[dict]) -> None:
+    rows = []
+    for item in items:
+        top = (item.get("odoo_evidence") or [{}])[0]
+        rows.append({
+            "ID": item.get("requirement_id") or item.get("source_requirement_id"),
+            "Requirement": item["comparison_text"],
+            "Module": item.get("module") or "",
+            "Status": STATUS_LABELS.get(item.get("comparison_status"), item.get("comparison_status") or "Not searched"),
+            "Top app": top.get("app") or top.get("doc_area") or "",
+            "Top passage": short_title(top.get("title", "")),
+            "Score": top.get("rerank_score") if top.get("rerank_score") is not None else top.get("semantic_score"),
+            "Suggested apps": ", ".join(item.get("candidate_apps") or []),
+            "Link": top.get("source_url") or None,
+        })
+    st.dataframe(
+        rows,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Requirement": st.column_config.TextColumn(width="large"),
+            "Score": st.column_config.NumberColumn(format="%.2f", width="small"),
+            "Link": st.column_config.LinkColumn(display_text="Open"),
+        },
+    )
+    searched = [item for item in items if item.get("odoo_evidence")]
+    if not searched:
+        return
+    labels = {f"{item.get('requirement_id', '')} \u00b7 {item['comparison_text'][:90]}": item for item in searched}
+    choice = st.selectbox("Inspect evidence for", list(labels), key=f"evidence-item-{document_id}")
+    item = labels[choice]
+    if item.get("comparison_kind") == "pain_point":
+        st.caption(f"Pain point in the RFP: {item.get('source_text', '')}")
+    st.caption("Searched as: " + " | ".join(item.get("search_queries") or []))
+    classification = item.get("classification")
+    if classification:
+        review = item.get("classification_review") or {}
+        fit = review.get("fit") or classification["fit"]
+        decided = review.get("status", "pending_review").replace("_", " ")
+        st.markdown(f"**Verdict: {FIT_LABELS.get(fit, fit)}** ({decided}). {classification.get('rationale', '')}")
+        for citation in classification.get("citations") or []:
+            st.markdown(f"> \u201c{citation['quote']}\u201d  \n> \u2014 passage {citation['passage']}, "
+                        f"[{short_title(citation.get('title') or '')}]({citation.get('source_url')})")
+        for label, key in (("Gaps", "gaps"), ("Assumptions", "assumptions"), ("Checks", "flags")):
+            if classification.get(key):
+                st.caption(f"{label}: " + "; ".join(classification[key]))
+    for rank, evidence in enumerate(item["odoo_evidence"], start=1):
+        score = evidence.get("rerank_score")
+        score_text = f"relevance {score:.2f}" if score is not None else f"similarity {evidence.get('semantic_score') or 0:.2f}"
+        where = " > ".join(evidence.get("heading_path") or [])
+        with st.expander(f"{rank}. {evidence['title']} \u00b7 {evidence.get('app') or evidence.get('doc_area')} \u00b7 {score_text}"):
+            st.markdown(f"[{evidence['source_url']}]({evidence['source_url']})" + (f"  \n{where}" if where else ""))
+            st.text(evidence["excerpt"][:2000])
+
+
+def render_comparison(document_id: str) -> list[dict] | None:
     st.caption("Copies the approved requirements and pain points into the comparison list. No LLM call is made.")
     if st.button("Prepare Odoo comparison items", key=f"prepare-comparison-{document_id}"):
         try:
@@ -311,30 +524,585 @@ def render_comparison(document_id: str) -> None:
         comparison_items = comparison_response.json()["items"]
     except requests.RequestException as error:
         st.error(f"Could not load comparison items: {error}")
-        return
+        return None
     if not comparison_items:
-        return
-    if st.button("Search Odoo documentation for evidence", key=f"search-odoo-{document_id}"):
-        try:
-            searched = requests.post(f"{API_URL}/api/rfps/{document_id}/comparison-items/search-odoo", timeout=300)
-            if searched.status_code >= 400:
-                st.error(error_detail(searched, "Odoo documentation search failed."))
-            else:
-                result = searched.json()
-                st.success(
-                    f"Searched {result['count']} items. {result['retrieval_candidate_count']} top passages "
-                    f"meet the {result['similarity_threshold']:.2f} retrieval cutoff; "
-                    f"{result['weak_retrieval_count']} are below it, "
-                    f"and {result['keyword_only_count']} have keyword-only results."
-                )
-                st.rerun()
-        except requests.RequestException as error:
-            st.error(f"Could not search Odoo documentation: {error}")
+        return None
+
+    render_search_settings(document_id)
     st.caption(
-        "Search results are related documentation passages, not fit decisions. Standard vs custom "
-        "classification is a separate, later step."
+        "Each requirement is rewritten into Odoo terminology, searched by meaning and by keyword, and the best "
+        "passages are reranked. The results are evidence for review, not a decision on standard vs custom."
     )
-    st.dataframe(comparison_items, hide_index=True, width="stretch")
+    col_button, col_option = st.columns([1, 3])
+    redo = col_option.checkbox(
+        "Search all items again (otherwise only new or changed ones)", key=f"search-all-{document_id}"
+    )
+    if col_button.button("Search Odoo documentation", key=f"search-odoo-{document_id}"):
+        start_job(document_id, "search-odoo", "odoo_search", redo)
+    render_job(document_id, "odoo_search")
+    render_evidence(document_id, comparison_items)
+    return comparison_items
+
+
+def render_classification(document_id: str, items: list[dict]) -> None:
+    searched = [item for item in items if item.get("search_key")]
+    if not searched:
+        st.caption("Search the Odoo documentation first.")
+        return
+    st.caption(
+        "Each requirement is judged only from its evidence passages. A Standard, Configuration or Partial verdict "
+        "must quote a passage; quotes are checked word for word and unverifiable verdicts become Needs review. "
+        "Review every row. Approved: your Fit is used. To correct a verdict, change Fit, write the reason in Note "
+        "(it replaces the model's rationale in the proposal and the estimate) and approve. "
+        "Rejected: the row is left out of the estimate and the proposal (use it for goals or items that are "
+        "not real requirements)."
+    )
+    col_button, col_option = st.columns([1, 3])
+    redo = col_option.checkbox(
+        "Classify all items again (otherwise only new or changed ones)", key=f"classify-all-{document_id}"
+    )
+    if col_button.button("Classify requirements", key=f"classify-{document_id}"):
+        start_job(document_id, "classify", "odoo_classify", redo)
+    render_job(document_id, "odoo_classify")
+
+    classified = [item for item in items if item.get("classification")]
+    if not classified:
+        return
+    stale = [item for item in classified if item.get("classification_stale")]
+    if stale:
+        st.warning(f"{len(stale)} classification(s) predate the current evidence. Classify again to refresh them.")
+    approved = [item for item in classified if (item.get("classification_review") or {}).get("status") == "approved"]
+    counts: dict[str, int] = {}
+    for item in approved:
+        counts[item["fit_status"]] = counts.get(item["fit_status"], 0) + 1
+    st.info(
+        f"{len(approved)}/{len(classified)} classifications approved. "
+        + (", ".join(f"{FIT_LABELS[fit]}: {count}" for fit, count in counts.items()) if counts else "")
+    )
+
+    def review_payload(item: dict, **changes) -> dict:
+        review = item.get("classification_review") or {}
+        return {"id": item["id"], "fit": review.get("fit") or item["classification"]["fit"],
+                "status": review.get("status", "pending_review"), "note": review.get("note", ""), **changes}
+
+    confident = [
+        item for item in classified
+        if (item.get("classification_review") or {}).get("status", "pending_review") == "pending_review"
+        and not item.get("classification_stale")
+        and item["classification"]["fit"] != "needs_review"
+        and not item["classification"].get("flags")
+        and item["classification"].get("confidence", 0) >= 0.8
+    ]
+    if confident and st.button(
+        f"Approve {len(confident)} pending verdict(s) with confidence \u2265 0.8 and no flags",
+        key=f"bulk-approve-fit-{document_id}",
+    ):
+        saved = requests.put(
+            f"{API_URL}/api/rfps/{document_id}/comparison-items/review",
+            json=[review_payload(item, status="approved") for item in confident], timeout=30,
+        )
+        if saved.status_code >= 400:
+            st.error(error_detail(saved, "Could not save the review."))
+        else:
+            st.rerun()
+
+    rows = []
+    for item in classified:
+        classification = item["classification"]
+        review = item.get("classification_review") or {}
+        rows.append({
+            "id": item["id"],
+            "ID": item.get("requirement_id", ""),
+            "Requirement": item["comparison_text"],
+            "Model verdict": FIT_LABELS.get(classification["fit"], classification["fit"]),
+            "Fit": review.get("fit") or classification["fit"],
+            "Apps": ", ".join(classification.get("apps") or []),
+            "Edition": classification.get("edition", "unknown"),
+            "Confidence": classification.get("confidence"),
+            "Rationale": classification.get("rationale", ""),
+            "Gaps": "; ".join(classification.get("gaps") or []),
+            "Flags": "; ".join(classification.get("flags") or []) + (" [stale]" if item.get("classification_stale") else ""),
+            "Decision": review.get("status", "pending_review"),
+            "Note": review.get("note", ""),
+        })
+    edited = st.data_editor(
+        rows,
+        hide_index=True,
+        width="stretch",
+        key=f"classification-editor-{document_id}",
+        column_config={
+            "id": None,
+            "ID": st.column_config.TextColumn(disabled=True, width="small"),
+            "Requirement": st.column_config.TextColumn(disabled=True, width="large"),
+            "Model verdict": st.column_config.TextColumn(disabled=True, width="small"),
+            "Fit": st.column_config.SelectboxColumn(options=list(FIT_LABELS), required=True, width="small"),
+            "Apps": st.column_config.TextColumn(disabled=True, width="small"),
+            "Edition": st.column_config.TextColumn(disabled=True, width="small"),
+            "Confidence": st.column_config.NumberColumn(disabled=True, format="%.2f", width="small"),
+            "Rationale": st.column_config.TextColumn(disabled=True, width="large"),
+            "Gaps": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Flags": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Decision": st.column_config.SelectboxColumn(
+                options=REVIEW_STATUSES, required=True, width="small",
+                help="approved: use the Fit column. rejected: leave this row out of the estimate and proposal.",
+            ),
+            "Note": st.column_config.TextColumn(width="medium"),
+        },
+    )
+    if st.button("Save classification review", key=f"save-classification-{document_id}"):
+        if hasattr(edited, "to_dict"):
+            edited = edited.to_dict("records")
+        payload = [{"id": row["id"], "fit": row["Fit"], "status": row["Decision"], "note": row["Note"] or ""}
+                   for row in edited]
+        saved = requests.put(f"{API_URL}/api/rfps/{document_id}/comparison-items/review", json=payload, timeout=30)
+        if saved.status_code >= 400:
+            st.error(error_detail(saved, "Could not save the review."))
+        else:
+            st.success(f"Saved {saved.json()['updated']} decision(s).")
+            st.rerun()
+
+
+ALLOWANCE_LABELS = {
+    "project_management": "Project management",
+    "user_acceptance_testing": "User acceptance testing",
+    "training": "Training",
+    "go_live_support": "Go-live support",
+}
+ESTIMABLE_FITS = ("standard", "configuration", "partial", "custom", "third_party")
+
+
+def approved_fit(item: dict) -> str | None:
+    review = item.get("classification_review") or {}
+    if not item.get("classification") or review.get("status") != "approved":
+        return None
+    return review.get("fit") or item["classification"]["fit"]
+
+
+def put_json(path: str, payload, failure: str) -> bool:
+    try:
+        saved = requests.put(f"{API_URL}{path}", json=payload, timeout=30)
+    except requests.RequestException as error:
+        st.error(f"{failure} {error}")
+        return False
+    if saved.status_code >= 400:
+        st.error(error_detail(saved, failure))
+        return False
+    return True
+
+
+def render_estimate_settings(document_id: str, settings: dict) -> None:
+    with st.expander("Project-wide allowances (percent of build hours)"):
+        st.caption(
+            "Project management, user acceptance testing, training and go-live support are not estimated per "
+            "requirement. They are added as a share of the build hours. These are starting values: set them to "
+            "what your team plans for this client."
+        )
+        allowances = dict(settings.get("allowances") or {})
+        columns = st.columns(len(allowances) + 1)
+        edited = {}
+        for column, (name, percent) in zip(columns, allowances.items()):
+            edited[name] = column.number_input(
+                ALLOWANCE_LABELS.get(name, name.replace("_", " ").capitalize()), min_value=0.0, max_value=200.0,
+                value=float(percent), step=1.0, key=f"allowance-{document_id}-{name}",
+            )
+        hours_per_day = columns[-1].number_input(
+            "Hours per person-day", min_value=1.0, max_value=24.0, value=float(settings.get("hours_per_day") or 8),
+            step=0.5, key=f"hours-per-day-{document_id}",
+        )
+        if st.button("Save allowances", key=f"save-allowances-{document_id}") and put_json(
+            f"/api/rfps/{document_id}/estimate-settings",
+            {**settings, "allowances": edited, "hours_per_day": hours_per_day},
+            "Could not save the allowances.",
+        ):
+            st.rerun()
+
+
+def render_estimate(document_id: str, items: list[dict]) -> None:
+    eligible = [item for item in items if approved_fit(item) in ESTIMABLE_FITS]
+    if not eligible:
+        st.caption(
+            "Approve classifications first. Items whose fit is Needs review or Not software are not estimated."
+        )
+        return
+    st.caption(
+        "Each approved requirement is broken into tasks with optimistic, likely and pessimistic hours. The expected "
+        "hours use the PERT formula (low + 4 \u00d7 likely + high) \u00f7 6, and the 80% range comes from the spread. "
+        "The base setup of each app is estimated once. Estimates you approve become references for similar "
+        "requirements in later RFPs. Pricing is not calculated here."
+    )
+    try:
+        response = requests.get(f"{API_URL}/api/rfps/{document_id}/estimate", timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load the estimate: {error}")
+        return
+    settings, summary = payload["settings"], payload["summary"]
+    render_estimate_settings(document_id, settings)
+
+    col_button, col_option = st.columns([1, 3])
+    redo = col_option.checkbox(
+        "Estimate all items again (otherwise only new or changed ones)", key=f"estimate-all-{document_id}"
+    )
+    if col_button.button("Estimate effort", key=f"estimate-{document_id}"):
+        start_job(document_id, "estimate", "effort_estimate", redo)
+    render_job(document_id, "effort_estimate")
+    if payload.get("history_size"):
+        st.caption(f"{payload['history_size']} approved estimate(s) are available as calibration references.")
+    else:
+        st.caption("No approved estimates yet. The first RFPs are estimated without references; "
+                   "the estimates you approve calibrate later ones.")
+
+    estimated = [item for item in items if item.get("estimate")]
+    if not estimated:
+        return
+    counts = summary["counts"]
+    low, high = summary["range_80"]
+    metrics = st.columns(4)
+    metrics[0].metric("Expected effort", f"{summary['total_hours']:,.0f} h")
+    metrics[1].metric("Person-days", f"{summary['total_days']:,.1f}")
+    metrics[2].metric("80% range", f"{low:,.0f}\u2013{high:,.0f} h")
+    metrics[3].metric("Estimates approved", f"{counts.get('approved', 0)}/{counts['estimated'] + counts.get('rejected', 0)}")
+    notes = []
+    if counts.get("stale"):
+        notes.append(f"{counts['stale']} estimate(s) predate a change in wording or fit; estimate again to refresh them.")
+    if payload.get("app_setup_stale"):
+        notes.append("The set of apps changed since the base setup was estimated; estimate again to refresh it.")
+    if payload.get("app_setup_missing"):
+        notes.append(f"{len(payload['app_setup_missing'])} app(s) have no base-setup estimate and count as 0 h: "
+                     + ", ".join(payload["app_setup_missing"]) + ". Use Estimate effort (it asks only for these) "
+                     "or enter your hours below.")
+    goals = [item.get("requirement_id", "") for item in estimated if (item.get("estimate") or {}).get("goal")]
+    if goals:
+        notes.append(f"{len(goals)} row(s) read as business goals rather than work: {', '.join(goals)}. "
+                     "Reject them in step 4 so they leave the estimate and the proposal's requirement table.")
+    if counts.get("waiting_for_fit"):
+        notes.append(f"{counts['waiting_for_fit']} classified item(s) are not in the total until their fit is approved.")
+    if counts.get("not_estimated"):
+        notes.append(f"{counts['not_estimated']} item(s) with an approved fit have no estimate yet.")
+    if counts.get("excluded"):
+        notes.append(f"{counts['excluded']} item(s) were rejected in the classification review and are left out.")
+    if counts.get("not_estimable"):
+        notes.append(f"{counts['not_estimable']} item(s) are Needs review or Not software and are not in the total.")
+    for note in notes:
+        st.warning(note)
+
+    def review_payload(item: dict, **changes) -> dict:
+        review = item.get("estimate_review") or {}
+        return {"id": item["id"], "status": review.get("status", "pending_review"), "hours": review.get("hours"),
+                "note": review.get("note", ""), **changes}
+
+    clean = [
+        item for item in estimated
+        if (item.get("estimate_review") or {}).get("status", "pending_review") == "pending_review"
+        and not item.get("estimate_stale") and not item["estimate"].get("flags")
+    ]
+    if clean and st.button(f"Approve {len(clean)} pending estimate(s) with no flags",
+                           key=f"bulk-approve-estimate-{document_id}"):
+        if put_json(f"/api/rfps/{document_id}/comparison-items/estimate-review",
+                    [review_payload(item, status="approved") for item in clean], "Could not save the review."):
+            st.rerun()
+
+    rows = []
+    for item in estimated:
+        estimate = item["estimate"]
+        review = item.get("estimate_review") or {}
+        rows.append({
+            "id": item["id"],
+            "ID": item.get("requirement_id", ""),
+            "Requirement": item["comparison_text"],
+            "Fit": FIT_LABELS.get(estimate["fit"], estimate["fit"]),
+            "Complexity": estimate.get("complexity", ""),
+            "Low": estimate.get("low_hours"),
+            "Expected": estimate.get("expected_hours"),
+            "High": estimate.get("high_hours"),
+            "Your hours": review.get("hours"),
+            "Confidence": estimate.get("confidence"),
+            "Flags": "; ".join(estimate.get("flags") or []) + (" [stale]" if item.get("estimate_stale") else ""),
+            "Decision": review.get("status", "pending_review"),
+            "Note": review.get("note", ""),
+        })
+    edited = st.data_editor(
+        rows,
+        hide_index=True,
+        width="stretch",
+        key=f"estimate-editor-{document_id}",
+        column_config={
+            "id": None,
+            "ID": st.column_config.TextColumn(disabled=True, width="small"),
+            "Requirement": st.column_config.TextColumn(disabled=True, width="large"),
+            "Fit": st.column_config.TextColumn(disabled=True, width="small"),
+            "Complexity": st.column_config.TextColumn(disabled=True, width="small"),
+            "Low": st.column_config.NumberColumn(disabled=True, format="%.0f", width="small"),
+            "Expected": st.column_config.NumberColumn(disabled=True, format="%.1f", width="small"),
+            "High": st.column_config.NumberColumn(disabled=True, format="%.0f", width="small"),
+            "Your hours": st.column_config.NumberColumn(
+                min_value=0.0, format="%.1f", width="small",
+                help="Leave empty to use the expected hours. Your figure is what later RFPs learn from.",
+            ),
+            "Confidence": st.column_config.NumberColumn(disabled=True, format="%.2f", width="small"),
+            "Flags": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Decision": st.column_config.SelectboxColumn(options=REVIEW_STATUSES, required=True, width="small"),
+            "Note": st.column_config.TextColumn(width="medium"),
+        },
+    )
+    if st.button("Save estimate review", key=f"save-estimate-{document_id}"):
+        if hasattr(edited, "to_dict"):
+            edited = edited.to_dict("records")
+        review_rows = []
+        for row in edited:
+            hours = row["Your hours"]
+            hours = None if hours is None or (isinstance(hours, float) and math.isnan(hours)) else float(hours)
+            review_rows.append({"id": row["id"], "status": row["Decision"], "hours": hours, "note": row["Note"] or ""})
+        if put_json(f"/api/rfps/{document_id}/comparison-items/estimate-review", review_rows,
+                    "Could not save the review."):
+            st.success(f"Saved {len(review_rows)} decision(s).")
+            st.rerun()
+
+    labels = {f"{item.get('requirement_id', '')} \u00b7 {item['comparison_text'][:90]}": item for item in estimated}
+    choice = st.selectbox("Inspect estimate for", list(labels), key=f"estimate-item-{document_id}")
+    estimate = labels[choice]["estimate"]
+    st.dataframe(
+        [{"Activity": task["activity"].replace("_", " "), "Task": task.get("description", ""),
+          "Low": task["low"], "Likely": task["likely"], "High": task["high"], "Expected": task["expected"]}
+         for task in estimate.get("tasks") or []],
+        hide_index=True, width="stretch",
+    )
+    for label, key in (("Size drivers", "drivers"), ("Assumptions", "assumptions"),
+                       ("Questions for the client", "questions"), ("Checks", "flags")):
+        if estimate.get(key):
+            st.caption(f"{label}: " + "; ".join(estimate[key]))
+    if estimate.get("references"):
+        st.caption(f"Calibrated against {len(estimate['references'])} approved estimate(s) from earlier RFPs.")
+
+    app_setup = payload.get("app_setup") or {}
+    if app_setup:
+        st.markdown("**Base setup per app** (counted once, not per requirement)")
+        st.caption("An app is an Odoo module such as Accounting or Inventory. \u201cCovered by\u201d means the model "
+                   "sees no separate setup work: it is a setting or feature that comes with that app or the platform.")
+        if st.button("Re-estimate base setup only", key=f"redo-app-setup-{document_id}",
+                     help="Asks again for every app's base setup; requirement estimates are kept."):
+            start_job(document_id, "estimate", "effort_estimate", False, part="app_setup")
+        overrides = settings.get("app_hours") or {}
+        setup_rows = [
+            {"App": app, "Expected": setup.get("expected_hours"), "Your hours": overrides.get(app),
+             "Covered by": setup.get("covered_by") or "",
+             "Size drivers": "; ".join(setup.get("drivers") or []),
+             "Checks": "; ".join(setup.get("flags") or []),
+             "Assumptions": "; ".join(setup.get("assumptions") or [])}
+            for app, setup in sorted(app_setup.items())
+        ]
+        edited_setup = st.data_editor(
+            setup_rows, hide_index=True, width="stretch", key=f"app-setup-editor-{document_id}",
+            column_config={
+                "App": st.column_config.TextColumn(disabled=True, width="small"),
+                "Expected": st.column_config.NumberColumn(disabled=True, format="%.1f", width="small"),
+                "Your hours": st.column_config.NumberColumn(min_value=0.0, format="%.1f", width="small"),
+                "Covered by": st.column_config.TextColumn(disabled=True, width="small"),
+                "Size drivers": st.column_config.TextColumn(disabled=True, width="large"),
+                "Checks": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Assumptions": st.column_config.TextColumn(disabled=True, width="large"),
+            },
+        )
+        if st.button("Save app setup hours", key=f"save-app-setup-{document_id}"):
+            if hasattr(edited_setup, "to_dict"):
+                edited_setup = edited_setup.to_dict("records")
+            app_hours = {
+                row["App"]: float(row["Your hours"]) for row in edited_setup
+                if row["Your hours"] is not None and not (isinstance(row["Your hours"], float)
+                                                           and math.isnan(row["Your hours"]))
+            }
+            if put_json(f"/api/rfps/{document_id}/estimate-settings", {**settings, "app_hours": app_hours},
+                        "Could not save the app hours."):
+                st.rerun()
+
+    st.markdown("**How the total is built**")
+    breakdown = [
+        {"Part": "Requirements", "Hours": summary["requirements_hours"]},
+        {"Part": "Base setup of apps", "Hours": summary["app_setup_hours"]},
+        *({"Part": f"{ALLOWANCE_LABELS.get(row['name'], row['name'])} ({row['percent']:g}%)", "Hours": row["hours"]}
+          for row in summary["allowances"]),
+        {"Part": "Total", "Hours": summary["total_hours"]},
+    ]
+    col_parts, col_activity, col_fit = st.columns(3)
+    col_parts.dataframe(breakdown, hide_index=True, width="stretch")
+    col_activity.dataframe(
+        [{"Activity": name.replace("_", " "), "Hours": hours} for name, hours in summary["by_activity"].items()],
+        hide_index=True, width="stretch",
+    )
+    col_fit.dataframe(
+        [{"Fit": FIT_LABELS.get(fit, fit), "Hours": hours} for fit, hours in summary["by_fit"].items()],
+        hide_index=True, width="stretch",
+    )
+    if summary["client_questions"]:
+        render_client_questions(document_id, summary)
+
+
+def render_client_questions(document_id: str, summary: dict) -> None:
+    raw = summary["client_questions"]
+    merged = summary.get("merged_questions")
+    title = (f"Questions for the client ({len(merged)}, merged from {len(raw)})" if merged
+             else f"Questions for the client ({len(raw)}, not merged yet)")
+    with st.expander(title, expanded=bool(merged)):
+        if summary.get("merged_questions_stale"):
+            st.warning("Estimates changed since the questions were merged; merge them again.")
+        if st.button("Merge questions" if not merged else "Merge questions again", key=f"merge-q-{document_id}",
+                     help="Merges overlapping questions into a short list by topic (one or two Groq requests). "
+                          "This list goes into the proposal's clarifications section."):
+            start_job(document_id, "estimate", "effort_estimate", False, part="questions")
+        if merged:
+            st.dataframe(
+                [{"Topic": row["topic"], "Question": row["question"], "Relates to": ", ".join(row.get("about") or []),
+                  "Merged from": row.get("merged_from", 1)} for row in merged],
+                hide_index=True, width="stretch",
+                column_config={"Question": st.column_config.TextColumn(width="large")},
+            )
+            show_all = st.toggle("Show the original questions", key=f"raw-q-{document_id}")
+        else:
+            show_all = True
+        if show_all:
+            st.dataframe([{"About": row["requirement_id"], "Question": row["question"]} for row in raw],
+                         hide_index=True, width="stretch")
+
+
+def render_library() -> None:
+    with st.expander("Company library and Word template (shared by every proposal)"):
+        st.caption(
+            "Write these once; every proposal reuses them word for word. They are never sent to the LLM. "
+            "Empty entries appear in the draft as highlighted placeholders."
+        )
+        try:
+            library = requests.get(f"{API_URL}/api/proposal-library", timeout=10).json()
+        except (requests.RequestException, ValueError) as error:
+            st.error(f"Could not load the library: {error}")
+            return
+        entries = library["entries"]
+        edited = {}
+        for key, label in library["keys"].items():
+            if key == "company_name":
+                edited[key] = st.text_input(label, value=entries.get(key, ""), key=f"library-{key}")
+            else:
+                edited[key] = st.text_area(label, value=entries.get(key, ""), height=140, key=f"library-{key}",
+                                           help="Blank line between paragraphs; start a line with - for a bullet.")
+        if st.button("Save library", key="save-library") and put_json(
+            "/api/proposal-library", edited, "Could not save the library."
+        ):
+            st.success("Library saved.")
+        st.markdown("**Word template**")
+        st.caption("Upload a past proposal or a branded .docx: its styles, headers and footers are reused and its "
+                   "body text is dropped.")
+        if library.get("template"):
+            st.caption("A template is in use.")
+            if st.button("Remove template", key="remove-template"):
+                requests.delete(f"{API_URL}/api/proposal-template", timeout=10)
+                st.rerun()
+        upload = st.file_uploader("Template (.docx)", type=["docx"], key="template-upload")
+        if upload is not None and st.button("Use this template", key="save-template"):
+            saved = requests.put(
+                f"{API_URL}/api/proposal-template",
+                files={"file": (upload.name, upload.getvalue(),
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+                timeout=60,
+            )
+            if saved.status_code >= 400:
+                st.error(error_detail(saved, "Could not use this template."))
+            else:
+                st.rerun()
+
+
+def render_proposal(document_id: str, items: list[dict]) -> None:
+    if not any(approved_fit(item) for item in items):
+        st.caption("Approve classifications first. The draft uses only reviewed data.")
+        return
+    st.caption(
+        "The outline follows what the RFP asks the proposal to contain (or a standard outline). Tables come from "
+        "the reviewed data, company sections from the library, and the remaining text is written by the LLM from "
+        "the extracted facts; figures not found in those facts are flagged. Names are restored only in the file. "
+        "The first page lists what still needs a human."
+    )
+    render_library()
+    try:
+        payload = requests.get(f"{API_URL}/api/rfps/{document_id}/proposal", timeout=15).json()
+    except (requests.RequestException, ValueError) as error:
+        st.error(f"Could not load the proposal: {error}")
+        return
+    settings = payload["settings"]
+    with st.expander("Proposal settings", expanded=not payload.get("files")):
+        col_a, col_b = st.columns(2)
+        client_name = col_a.text_input("Client name (only used locally, in the file)", value=settings["client_name"],
+                                       key=f"proposal-client-{document_id}")
+        if settings.get("client_name_guessed"):
+            col_a.caption("Guessed from the RFP. Check it and save.")
+        title = col_b.text_input("Title", value=settings["title"] or "Odoo ERP implementation proposal",
+                                 key=f"proposal-title-{document_id}")
+        col_c, col_d, col_e, col_f = st.columns(4)
+        currency = col_c.text_input("Currency", value=settings["currency"], key=f"proposal-currency-{document_id}",
+                                    help="Leave empty to use the currency the RFP asks for.")
+        day_rate = col_d.number_input("Day rate (optional)", min_value=0.0, value=float(settings["day_rate"] or 0),
+                                      step=100.0, key=f"proposal-rate-{document_id}",
+                                      help="0 leaves the amounts as placeholders for your sales team.")
+        team_size = col_e.number_input("Team size for the plan", min_value=0.5, max_value=100.0,
+                                       value=float(settings["team_size"]), step=0.5,
+                                       key=f"proposal-team-{document_id}")
+        users = col_f.number_input("Odoo users (optional)", min_value=0, value=int(settings["licence_users"] or 0),
+                                   key=f"proposal-users-{document_id}",
+                                   help="0 uses the number stated in the RFP, if any.")
+        if st.button("Save settings", key=f"save-proposal-settings-{document_id}") and put_json(
+            f"/api/rfps/{document_id}/proposal-settings",
+            {"client_name": client_name, "title": title, "currency": currency, "day_rate": day_rate or None,
+             "team_size": team_size, "licence_users": users or None},
+            "Could not save the settings.",
+        ):
+            st.rerun()
+
+    col_button, col_option = st.columns([1, 3])
+    rewrite = col_option.checkbox("Rewrite all AI text (otherwise only sections whose facts changed)",
+                                  key=f"proposal-rewrite-{document_id}")
+    if col_button.button("Draft proposal", key=f"draft-proposal-{document_id}", type="primary"):
+        try:
+            started = requests.post(f"{API_URL}/api/rfps/{document_id}/proposal",
+                                    params={"rewrite": "true" if rewrite else "false"}, timeout=30)
+            if started.status_code >= 400:
+                st.error(error_detail(started, "Could not start the proposal draft."))
+            else:
+                st.session_state[f"job-seen-{document_id}-proposal"] = started.json()["id"]
+        except requests.RequestException as error:
+            st.error(f"Could not start the proposal draft: {error}")
+    render_job(document_id, "proposal")
+
+    files = payload.get("files") or {}
+    if not files:
+        return
+    columns = st.columns(len(files))
+    for column, kind in zip(columns, sorted(files, key=lambda k: k != "proposal")):
+        try:
+            content = requests.get(f"{API_URL}/api/rfps/{document_id}/proposal/file", params={"kind": kind},
+                                   timeout=30).content
+        except requests.RequestException:
+            continue
+        column.download_button(
+            f"Download {'proposal' if kind == 'proposal' else 'commercial proposal'} (.docx)", content,
+            file_name=f"{kind}.docx", key=f"download-{kind}-{document_id}",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+    notes = payload.get("notes") or []
+    if notes:
+        st.markdown(f"**Needs a human ({len(notes)})**: also on the first page of the draft")
+        for note in notes:
+            st.markdown(f"- {note}")
+    outline = payload.get("outline") or {}
+    with st.expander("Outline and AI-written text"):
+        written = payload.get("written") or {}
+        for index, section in enumerate(outline.get("sections") or []):
+            heading = f"{section['number']}. {section['title']}" if section.get("number") else section["title"]
+            st.markdown(f"**{heading}** \u00b7 {', '.join(section['blocks'])}"
+                        + (f" \u00b7 answers {', '.join(section['request_ids'])}" if section.get("request_ids") else ""))
+            for block in section["blocks"]:
+                entry = written.get(f"{index}:{block}")
+                if entry and entry.get("text"):
+                    st.text(entry["text"][:3000])
+                    for flag in entry.get("flags") or []:
+                        st.caption(f"Check: {flag}")
 
 
 def render_requirement_review(document_id: str, groq_configured: bool) -> None:
@@ -364,8 +1132,16 @@ def render_requirement_review(document_id: str, groq_configured: bool) -> None:
     render_review_table(document_id, payload)
     render_missed_items(document_id, payload)
 
-    st.subheader("3. Compare with Odoo documentation")
-    render_comparison(document_id)
+    st.subheader("3. Find Odoo documentation evidence")
+    comparison_items = render_comparison(document_id)
+
+    if comparison_items:
+        st.subheader("4. Classify: standard Odoo or custom")
+        render_classification(document_id, comparison_items)
+        st.subheader("5. Estimate effort")
+        render_estimate(document_id, comparison_items)
+        st.subheader("6. Draft the proposal")
+        render_proposal(document_id, comparison_items)
 
 
 st.set_page_config(page_title="RFP Intake | Odoo Consulting", page_icon="\U0001f4c4", layout="wide")

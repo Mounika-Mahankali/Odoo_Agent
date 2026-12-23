@@ -10,6 +10,8 @@ import psycopg
 
 from api.storage import connect
 
+from api.text_cleanup import repair_text
+
 DATA = Path(os.environ.get("ODOO_KB_DIR", "/data/knowledge_base"))
 PAGES = DATA / "odoo-20.0-pages.jsonl"
 CHUNKS = DATA / "odoo-20.0-chunks.jsonl"
@@ -66,7 +68,8 @@ def main() -> None:
                         break
                     suffix += 1
             page_ids[url] = page_id
-            content = row.get("content", "")
+            content = repair_text(row.get("content", ""))
+            row["title"] = repair_text(row.get("title", ""))
             db.execute("""INSERT INTO odoo_doc_pages(page_id,source_url,title,application,version,section_path,content,content_hash)
                 VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) ON CONFLICT(page_id) DO UPDATE SET
                 source_url=EXCLUDED.source_url,
@@ -77,12 +80,27 @@ def main() -> None:
             url_by_page_id[page_id] = url
             pages += 1
     chunks = 0
-    with CHUNKS.open(encoding="utf-8") as source, connect() as db:
+    rows_by_page: dict[str, list[dict]] = {}
+    with CHUNKS.open(encoding="utf-8") as source:
         for line in source:
             try: row = json.loads(line)
             except json.JSONDecodeError: continue
             page_id = page_ids.get(row.get("source_url"))
-            if not page_id: continue
+            if page_id:
+                rows_by_page.setdefault(page_id, []).append(row)
+    with connect() as db:
+        # Chunk IDs hash the chunk text, so changed text yields new IDs. Remove a page's
+        # chunks that the current chunk file no longer produces before inserting, or the
+        # (page_id, chunk_index) uniqueness rule would reject the new rows.
+        stale = 0
+        for page_id, page_rows in rows_by_page.items():
+            stale += db.execute(
+                "DELETE FROM odoo_doc_chunks WHERE page_id = %s AND NOT (chunk_id = ANY(%s))",
+                (page_id, [row["chunk_id"] for row in page_rows]),
+            ).rowcount
+        print(f"Removed {stale} chunks whose text changed or no longer exists.")
+        for row in (row for page_rows in rows_by_page.values() for row in page_rows):
+            page_id = page_ids[row["source_url"]]
             db.execute("""INSERT INTO odoo_doc_chunks(chunk_id,page_id,chunk_index,heading_path,content)
                 VALUES(%s,%s,%s,%s::jsonb,%s) ON CONFLICT(chunk_id) DO UPDATE SET
                 page_id=EXCLUDED.page_id, chunk_index=EXCLUDED.chunk_index,
@@ -94,6 +112,9 @@ def main() -> None:
     with connect() as db:
         counts = db.execute("SELECT (SELECT count(*) FROM odoo_doc_pages) AS page_count, (SELECT count(*) FROM odoo_doc_chunks) AS chunk_count").fetchone()
     print(f"Loaded {pages} pages and {chunks} chunks. Database totals: {counts['page_count']} pages, {counts['chunk_count']} chunks.")
+    # Derive area/category/app/localisation columns from each page URL.
+    from api.odoo_catalog import ensure_page_metadata
+    print(f"Updated catalog metadata for {ensure_page_metadata()} pages.")
 
 
 if __name__ == "__main__":

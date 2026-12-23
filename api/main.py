@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,24 +15,20 @@ from pathlib import Path
 from typing import Literal
 
 import psycopg
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from openai import OpenAIError
 from pydantic import BaseModel, Field
 
-from api import embeddings, extraction, requirements_extraction, storage
+from api import (
+    effort_estimate, embeddings, extraction, odoo_catalog, odoo_classify, odoo_search, proposal,
+    requirements_extraction, storage,
+)
 
 
 MAX_FILE_MB = int(os.environ.get("RFP_MAX_UPLOAD_MB", "100"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 logger = logging.getLogger(__name__)
-ODOO_EVIDENCE_MIN_SCORE = float(os.environ.get("ODOO_EVIDENCE_MIN_SCORE", "0.35"))
-if not 0.0 <= ODOO_EVIDENCE_MIN_SCORE <= 1.0:
-    raise RuntimeError("ODOO_EVIDENCE_MIN_SCORE must be between 0 and 1.")
-ODOO_SEMANTIC_CANDIDATE_LIMIT = int(os.environ.get("ODOO_SEMANTIC_CANDIDATE_LIMIT", "20"))
-ODOO_KEYWORD_CANDIDATE_LIMIT = int(os.environ.get("ODOO_KEYWORD_CANDIDATE_LIMIT", "20"))
-ODOO_EVIDENCE_RETURN_LIMIT = int(os.environ.get("ODOO_EVIDENCE_RETURN_LIMIT", "5"))
-ODOO_RRF_K = int(os.environ.get("ODOO_RRF_K", "60"))
 
 
 @asynccontextmanager
@@ -38,6 +36,7 @@ async def lifespan(_app: FastAPI):
     storage.initialize_database()
     storage.migrate_legacy_sqlite()
     storage.normalize_upload_filenames()
+    odoo_catalog.ensure_page_metadata()
     yield
 
 
@@ -291,7 +290,17 @@ def add_manual_requirement(document_id: str, request: ManualRequirement) -> dict
 def get_comparison_items(document_id: str) -> dict[str, object]:
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    return {"items": storage.list_comparison_items(document_id)}
+    items = storage.list_comparison_items(document_id)
+    for item in items:
+        if item.get("classification"):
+            # The evidence or wording changed after this verdict was made.
+            item["classification_stale"] = (
+                item["classification"].get("key") != odoo_classify.classification_key(item)
+            )
+        if item.get("estimate"):
+            # The wording, approved fit, gaps or apps changed after this estimate was made.
+            item["estimate_stale"] = item["estimate"].get("key") != effort_estimate.estimate_key(item)
+    return {"items": items}
 
 
 @app.post("/api/rfps/{document_id}/comparison-items/prepare")
@@ -341,6 +350,14 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
         }
         for item in approved
     ]
+    # Keep earlier rewrites, evidence, classifications and reviews for items whose wording has not
+    # changed, so preparing again after approving more items does not repeat paid work.
+    previous = {item["id"]: item for item in storage.list_comparison_items(document_id)}
+    carried = ("odoo_evidence", "comparison_status", "fit_status")
+    for index, item in enumerate(output):
+        old = previous.get(item["id"])
+        if old and odoo_search.rewrite_key(old) == odoo_search.rewrite_key(item):
+            output[index] = {**item, **{key: value for key, value in old.items() if key not in item or key in carried}}
     storage.save_comparison_items(document_id, output)
     return {
         "items": output,
@@ -349,142 +366,842 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
     }
 
 
-@app.post("/api/rfps/{document_id}/comparison-items/search-odoo")
-def search_odoo_evidence(document_id: str) -> dict[str, object]:
-    """Fuse semantic and keyword Odoo evidence rankings; this is not an AI fit verdict."""
+SEARCH_JOB = "odoo_search"
+CLASSIFY_JOB = "odoo_classify"
+ESTIMATE_JOB = "effort_estimate"
+REVIEW_STATUSES = ("pending_review", "approved", "rejected")
+FitCategory = Literal[tuple(odoo_classify.FIT_CATEGORIES)]  # type: ignore[valid-type]
+ReviewStatus = Literal[REVIEW_STATUSES]  # type: ignore[valid-type]
+
+
+class SearchSettings(BaseModel):
+    countries: list[str] = Field(default_factory=list, max_length=50)
+
+
+def _job_public(job: dict[str, object]) -> dict[str, object]:
+    return {key: job[key] for key in ("id", "rfp_id", "kind", "status", "progress", "total", "message", "result",
+                                      "created_at", "updated_at")}
+
+
+def _client_countries(record: dict[str, object]) -> list[str]:
+    """The consultant's saved countries, or ones detected from the RFP text (then saved)."""
+    if record.get("client_countries") is not None:
+        return list(record["client_countries"])
+    detected = odoo_catalog.detect_countries(str(record["extracted_text"]), odoo_catalog.available_localizations())
+    storage.set_client_countries(str(record["id"]), detected)
+    return detected
+
+
+def _index_status() -> dict[str, int]:
+    with storage.connect() as connection:
+        row = connection.execute(
+            """SELECT count(*) AS total, count(*) FILTER (WHERE embedding_model = %s) AS embedded
+               FROM odoo_doc_chunks""",
+            (embeddings.MODEL_ID,),
+        ).fetchone()
+    return {"total_chunks": int(row["total"]), "embedded_chunks": int(row["embedded"])}
+
+
+class ClassificationReview(BaseModel):
+    id: str
+    fit: FitCategory
+    status: ReviewStatus
+    note: str = Field(default="", max_length=4_000)
+
+
+def _search_key(item: dict, countries: list[str]) -> str:
+    return f"{odoo_search.rewrite_key(item)}|{','.join(sorted(countries))}"
+
+
+JOB_NAMES = {SEARCH_JOB: "search", CLASSIFY_JOB: "classification", ESTIMATE_JOB: "estimate"}
+
+
+def _ensure_no_other_job(document_id: str, kind: str) -> None:
+    """Search, classification and estimation all rewrite comparison items, so never run them together."""
+    for other in (SEARCH_JOB, CLASSIFY_JOB, ESTIMATE_JOB):
+        job = storage.latest_job(document_id, other) if other != kind else None
+        if job and job["status"] in ("queued", "running"):
+            raise HTTPException(status_code=409, detail=f"Wait for the running {JOB_NAMES[other]} job to finish.")
+
+
+def _job_error_message(error: Exception, activity: str = "searching") -> str:
+    if isinstance(error, OpenAIError):
+        status = getattr(error, "status_code", None)
+        if status == 429:
+            return f"Groq rate limit or daily quota reached while {activity}. Wait, then start it again; finished items are kept."
+        return f"Groq request failed while {activity} (HTTP {status or 'unknown'})."
+    if isinstance(error, (odoo_search.RerankProviderError, odoo_search.SearchConfigurationError,
+                          embeddings.EmbeddingConfigurationError, embeddings.EmbeddingProviderError)):
+        return str(error)[:500]
+    if isinstance(error, psycopg.Error):
+        return f"Database error while {activity}. Check that the documentation index is loaded."
+    return f"Failed unexpectedly while {activity}. Check the API logs."
+
+
+def run_odoo_search_job(job_id: str, document_id: str, all_items: bool = False) -> None:
+    """Background job: rewrite queries (cached per requirement wording), retrieve, rerank, save.
+
+    Only items not yet searched with their current wording and countries are processed,
+    unless `all_items` is set.
+    """
+    try:
+        storage.update_job(job_id, status="running", message="Preparing searches")
+        record = storage.get_document(document_id)
+        countries = _client_countries(record)
+        items = [
+            item for item in storage.list_comparison_items(document_id)
+            if all_items or item.get("search_key") != _search_key(item, countries)
+        ]
+        storage.update_job(job_id, total=len(items))
+        notes: list[str] = []
+
+        rewrites: dict[str, dict] = {}
+        pending = []
+        for item in items:
+            cached = item.get("search_rewrite") or {}
+            if cached.get("key") == odoo_search.rewrite_key(item):
+                rewrites[item["id"]] = cached
+            else:
+                pending.append(item)
+        reused = len(rewrites)
+        api_key = os.environ.get("GROQ_API_KEY")
+        if pending and api_key:
+            storage.update_job(job_id, message=f"Rewriting {len(pending)} requirement(s) into Odoo terminology")
+            fresh = odoo_search.rewrite_queries(
+                pending, odoo_catalog.app_catalog(),
+                api_key=api_key, model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            )
+            for item in pending:
+                if item["id"] in fresh:
+                    rewrites[item["id"]] = {"key": odoo_search.rewrite_key(item), **fresh[item["id"]]}
+        elif pending:
+            notes.append("GROQ_API_KEY is not set, so requirements were searched with their own wording only.")
+        if not odoo_search.rerank_available():
+            notes.append("Reranking is off (COHERE_API_KEY missing or ODOO_RERANK_PROVIDER=none).")
+
+        done = 0
+
+        def save_item(updated: dict) -> None:
+            nonlocal done
+            updated["search_rewrite"] = rewrites.get(updated["id"])
+            updated["search_key"] = _search_key(updated, countries)
+            updated["searched_at"] = datetime.now(timezone.utc).isoformat()
+            storage.save_comparison_results(document_id, [updated])
+            done += 1
+            storage.update_job(job_id, progress=done, message=f"Searched {done} of {len(items)} item(s)")
+
+        storage.update_job(job_id, message="Searching the Odoo documentation")
+        results = odoo_search.search_items(
+            items, odoo_search.SearchOptions(countries=countries), rewrites=rewrites, on_item=save_item
+        )
+        status_counts: dict[str, int] = {}
+        for item in results:
+            status_counts[item["comparison_status"]] = status_counts.get(item["comparison_status"], 0) + 1
+        storage.update_job(
+            job_id, status="succeeded", progress=len(results), message="Search finished",
+            result={"status_counts": status_counts, "countries": countries,
+                    "rewrites_reused": reused, "notes": notes},
+        )
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Odoo documentation search job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error))
+
+
+def _fallback_notes(models: list[str | None]) -> list[str]:
+    """Say when a fallback model answered because the main model's daily allowance ran out."""
+    primary = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+    counts: dict[str, int] = {}
+    for model in models:
+        if model and model != primary:
+            counts[model] = counts.get(model, 0) + 1
+    return [
+        f"{count} item(s) were answered by {model} because the daily Groq allowance for {primary} ran out. "
+        "Review them with extra care, or run again with \u201call\u201d ticked once the main model is available."
+        for model, count in counts.items()
+    ]
+
+
+def run_classify_job(job_id: str, document_id: str, all_items: bool = False) -> None:
+    """Background job: classify searched items whose wording or evidence changed since last time."""
+    try:
+        storage.update_job(job_id, status="running", message="Preparing classification")
+        items = [
+            item for item in storage.list_comparison_items(document_id)
+            if item.get("search_key") and (
+                all_items or (item.get("classification") or {}).get("key") != odoo_classify.classification_key(item)
+            )
+        ]
+        storage.update_job(job_id, total=len(items), message=f"Classifying {len(items)} item(s)")
+        done = 0
+
+        def save_batch(batch: list[tuple[dict, dict]]) -> None:
+            nonlocal done
+            updated = []
+            for item, classification in batch:
+                classification["classified_at"] = datetime.now(timezone.utc).isoformat()
+                # A new verdict needs a new consultant decision.
+                updated.append({
+                    **item,
+                    "classification": classification,
+                    "classification_review": {"status": "pending_review", "fit": classification["fit"], "note": ""},
+                    "fit_status": classification["fit"],
+                })
+            storage.save_comparison_results(document_id, updated)
+            done += len(batch)
+            storage.update_job(job_id, progress=done, message=f"Classified {done} of {len(items)} item(s)")
+
+        results = odoo_classify.classify_items(
+            items,
+            api_key=os.environ["GROQ_API_KEY"],
+            model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            version=odoo_catalog.docs_version(),
+            valid_apps={str(entry["app"]) for entry in odoo_catalog.app_catalog()},
+            on_batch=save_batch,
+        )
+        fit_counts: dict[str, int] = {}
+        for _item, classification in results:
+            fit_counts[classification["fit"]] = fit_counts.get(classification["fit"], 0) + 1
+        storage.update_job(
+            job_id, status="succeeded", progress=len(results), message="Classification finished",
+            result={"fit_counts": fit_counts,
+                    "downgraded": sum(1 for _i, c in results if c["model_fit"] != c["fit"]),
+                    "notes": _fallback_notes([c.get("model") for _i, c in results])},
+        )
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Classification job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "classifying"))
+
+
+@app.post("/api/rfps/{document_id}/comparison-items/classify", status_code=202)
+def classify_comparison_items(
+    document_id: str, background_tasks: BackgroundTasks, all: bool = False
+) -> dict[str, object]:
+    """Start (or return the running) classification job. `all=true` redoes unchanged items too."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not os.environ.get("GROQ_API_KEY"):
+        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    searched = [item for item in storage.list_comparison_items(document_id) if item.get("search_key")]
+    if not searched:
+        raise HTTPException(status_code=422, detail="Search the Odoo documentation first.")
+    _ensure_no_other_job(document_id, CLASSIFY_JOB)
+    job, created = storage.start_job(document_id, CLASSIFY_JOB, len(searched))
+    if created:
+        background_tasks.add_task(run_classify_job, str(job["id"]), document_id, all)
+    return {**_job_public(job), "created": created}
+
+
+@app.put("/api/rfps/{document_id}/comparison-items/review")
+def review_classifications(document_id: str, reviews: list[ClassificationReview]) -> dict[str, int]:
+    """Record the consultant's fit decision. The consultant's fit wins over the model's."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_other_job(document_id, "review")
+    by_id = {item["id"]: item for item in storage.list_comparison_items(document_id)}
+    unknown = [review.id for review in reviews if review.id not in by_id]
+    if unknown:
+        raise HTTPException(status_code=400, detail="One or more items do not belong to this RFP.")
+    unclassified = [review.id for review in reviews if not by_id[review.id].get("classification")]
+    if unclassified:
+        raise HTTPException(status_code=422, detail="Classify these items before reviewing them.")
+    updated = []
+    for review in reviews:
+        item = by_id[review.id]
+        item["classification_review"] = {
+            "status": review.status,
+            "fit": review.fit,
+            "note": review.note.strip(),
+            "overridden": review.fit != item["classification"]["fit"],
+            "reviewed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        item["fit_status"] = review.fit
+        updated.append(item)
+    storage.save_comparison_results(document_id, updated)
+    # An estimate made for another fit (or before approval) no longer calibrates anything.
+    storage.delete_effort_history([
+        item["id"] for item in updated
+        if item.get("estimate") and item["estimate"].get("key") != effort_estimate.estimate_key(item)
+    ])
+    return {"updated": len(updated)}
+
+
+class EstimateReview(BaseModel):
+    id: str
+    status: ReviewStatus
+    hours: float | None = Field(default=None, ge=0, le=100_000)
+    note: str = Field(default="", max_length=4_000)
+
+
+class EstimateSettings(BaseModel):
+    allowances: dict[str, float] = Field(default_factory=dict, max_length=20)
+    hours_per_day: float = Field(default=effort_estimate.DEFAULT_HOURS_PER_DAY, gt=0, le=24)
+    app_hours: dict[str, float] = Field(default_factory=dict, max_length=200)
+
+
+def _estimate_settings(record: dict[str, object]) -> dict:
+    return {**effort_estimate.default_settings(), **(record.get("estimate_settings") or {})}
+
+
+def _context_lines(document_id: str) -> list[str]:
+    """Project facts and requested services from the RFP (redacted wording), unless rejected."""
+    return [
+        item["requirement_text"] for item in storage.list_requirements(document_id)
+        if item.get("record_kind") in ("project_context", "service_requirement")
+        and item.get("review_status") != "rejected"
+    ]
+
+
+def _app_sections() -> dict[str, str]:
+    """Documentation section of each app (finance, general, productivity...), from the indexed docs."""
+    try:
+        return {str(row["app"]): str(row["category"]) for row in odoo_catalog.app_catalog() if row.get("category")}
+    except Exception:  # The sections only add context to the prompt.
+        logger.warning("Could not read the app catalog for the base-setup estimate", exc_info=True)
+        return {}
+
+
+def _refresh_client_questions(document_id: str, api_key: str, model: str, force: bool = False) -> dict | None:
+    """Merge the estimate's client questions by topic when they changed since the last merge (or when forced)."""
+    record = storage.get_document(document_id)
+    summary = _estimate_summary(record, storage.list_comparison_items(document_id))
+    raw = (summary or {}).get("client_questions") or []
+    key = effort_estimate.questions_key(raw)
+    stored = record.get("client_questions") or {}
+    if not force and stored.get("key") == key:
+        return None
+    merged = effort_estimate.consolidate_questions(raw, api_key=api_key, model=model) if raw else []
+    result = {"key": key, "questions": merged, "source_count": len(raw),
+              "merged_at": datetime.now(timezone.utc).isoformat()}
+    storage.set_client_questions(document_id, result)
+    return result
+
+
+ESTIMATE_PARTS = ("all", "app_setup", "questions")
+
+
+def run_estimate_job(job_id: str, document_id: str, all_items: bool = False, part: str = "all") -> None:
+    """Background job: estimate approved, estimable items that are new or changed, then the apps' base setup,
+    then merge the client questions. `part` redoes only the base setup or only the question list."""
+    try:
+        storage.update_job(job_id, status="running", message="Preparing estimates")
+        all_compared = storage.list_comparison_items(document_id)
+        eligible = [item for item in all_compared if effort_estimate.item_fit(item) in effort_estimate.ESTIMABLE_FITS]
+        items = [
+            item for item in eligible
+            if part == "all"
+            and (all_items or (item.get("estimate") or {}).get("key") != effort_estimate.estimate_key(item))
+        ]
+        context = _context_lines(document_id)
+        api_key = os.environ["GROQ_API_KEY"]
+        model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+        version = odoo_catalog.docs_version()
+        storage.update_job(job_id, total=len(items) + 2, message=f"Estimating {len(items)} item(s)")
+        references = {
+            item["id"]: storage.similar_effort_history(
+                odoo_search.requirement_query(item), effort_estimate.item_fit(item) or "", document_id
+            )
+            for item in items
+        }
+        done = 0
+
+        def save_batch(batch: list[tuple[dict, dict]]) -> None:
+            nonlocal done
+            updated = []
+            for item, estimate in batch:
+                estimate["estimated_at"] = datetime.now(timezone.utc).isoformat()
+                estimate["references"] = [ref["id"] for ref in references.get(item["id"], [])]
+                # A new estimate needs a new consultant decision before it calibrates anything.
+                updated.append({**item, "estimate": estimate,
+                                "estimate_review": {"status": "pending_review", "hours": None, "note": ""}})
+            storage.save_comparison_results(document_id, updated)
+            storage.delete_effort_history([item["id"] for item, _ in batch])
+            done += len(batch)
+            storage.update_job(job_id, progress=done, message=f"Estimated {done} of {len(items)} item(s)")
+
+        results = effort_estimate.estimate_items(
+            items, context_lines=context, references=references,
+            api_key=api_key, model=model, version=version, on_batch=save_batch,
+        ) if items else []
+
+        usage = effort_estimate.app_usage(storage.list_comparison_items(document_id))
+        setup = {}
+        setup_redone = 0
+        if part in ("all", "app_setup"):
+            record = storage.get_document(document_id)
+            setup = record.get("app_setup_estimate") or {}
+            setup_key = effort_estimate.app_setup_key(usage, context)
+            redo_all = all_items or part == "app_setup" or setup.get("key") != setup_key
+            # Apps the model skipped last time are asked again without redoing the rest.
+            todo = list(usage) if redo_all else effort_estimate.missing_setup(setup.get("apps") or {})
+            if usage and todo:
+                storage.update_job(job_id, message=f"Estimating base setup of {len(todo)} app(s)")
+                apps = effort_estimate.estimate_app_setup(
+                    usage, context_lines=context, api_key=api_key, model=model, version=version,
+                    sections=_app_sections(), only=todo,
+                )
+                if not redo_all:
+                    apps = {**(setup.get("apps") or {}), **apps}
+                setup = {"key": setup_key, "apps": apps, "usage": usage,
+                         "estimated_at": datetime.now(timezone.utc).isoformat()}
+                storage.set_app_setup_estimate(document_id, setup)
+                setup_redone = len(todo)
+            elif not usage:
+                setup = {"key": setup_key, "apps": {}, "usage": {}}
+                storage.set_app_setup_estimate(document_id, setup)
+        storage.update_job(job_id, progress=len(items) + 1, message="Merging the questions for the client")
+        notes = _fallback_notes([estimate.get("model") for _item, estimate in results])
+        try:
+            questions = _refresh_client_questions(document_id, api_key, model, force=part == "questions")
+        except Exception as error:
+            if part == "questions":
+                raise
+            # The estimates are saved; only the merged list is missing, and it can be redone on its own.
+            logger.exception("Merging client questions failed for %s", document_id)
+            questions = None
+            notes = [*notes, _job_error_message(error, "merging the client questions")
+                     + " The estimates are saved; use Merge questions to try again."]
+        storage.update_job(
+            job_id, status="succeeded", progress=len(items) + 2, message="Estimate finished",
+            result={"part": part, "estimated": len(results),
+                    "flagged": sum(1 for _item, estimate in results if estimate["flags"]),
+                    "goals": sum(1 for _item, estimate in results if estimate.get("goal")),
+                    "with_references": sum(1 for item in items if references.get(item["id"])),
+                    "app_setup_redone": setup_redone, "apps": len(usage),
+                    "apps_missing": len(effort_estimate.missing_setup(setup.get("apps") or {})),
+                    "questions": len(questions["questions"]) if questions else None,
+                    "questions_from": questions["source_count"] if questions else None,
+                    "notes": notes},
+        )
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Estimate job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "estimating"))
+
+
+@app.post("/api/rfps/{document_id}/comparison-items/estimate", status_code=202)
+def estimate_comparison_items(
+    document_id: str, background_tasks: BackgroundTasks, all: bool = False, part: str = "all"
+) -> dict[str, object]:
+    """Start (or return the running) estimate job. `all=true` redoes unchanged items too.
+    `part=app_setup` redoes only the apps' base setup; `part=questions` only merges the client questions."""
+    if part not in ESTIMATE_PARTS:
+        raise HTTPException(status_code=400, detail=f"part must be one of {', '.join(ESTIMATE_PARTS)}.")
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not os.environ.get("GROQ_API_KEY"):
+        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    eligible = [
+        item for item in storage.list_comparison_items(document_id)
+        if effort_estimate.item_fit(item) in effort_estimate.ESTIMABLE_FITS
+    ]
+    if not eligible:
+        raise HTTPException(
+            status_code=422,
+            detail="Approve at least one classification with a fit other than Needs review or Not software first.",
+        )
+    _ensure_no_other_job(document_id, ESTIMATE_JOB)
+    job, created = storage.start_job(document_id, ESTIMATE_JOB, len(eligible) + 2)
+    if created:
+        background_tasks.add_task(run_estimate_job, str(job["id"]), document_id, all, part)
+    return {**_job_public(job), "created": created}
+
+
+@app.put("/api/rfps/{document_id}/comparison-items/estimate-review")
+def review_estimates(document_id: str, reviews: list[EstimateReview]) -> dict[str, int]:
+    """Record the consultant's decision and hours. Approved estimates become references for later RFPs."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_other_job(document_id, "review")
+    by_id = {item["id"]: item for item in storage.list_comparison_items(document_id)}
+    if any(review.id not in by_id for review in reviews):
+        raise HTTPException(status_code=400, detail="One or more items do not belong to this RFP.")
+    if any(not by_id[review.id].get("estimate") for review in reviews):
+        raise HTTPException(status_code=422, detail="Estimate these items before reviewing them.")
+    updated, withdrawn = [], []
+    for review in reviews:
+        item = by_id[review.id]
+        estimate = item["estimate"]
+        item["estimate_review"] = {
+            "status": review.status,
+            "hours": review.hours,
+            "note": review.note.strip(),
+            "overridden": review.hours is not None and round(review.hours, 1) != estimate["expected_hours"],
+            "reviewed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        updated.append(item)
+        if review.status == "approved" and estimate.get("key") == effort_estimate.estimate_key(item):
+            storage.save_effort_history({
+                "id": item["id"], "rfp_id": document_id,
+                "requirement_text": odoo_search.requirement_query(item), "fit": estimate["fit"],
+                "apps": (item.get("classification") or {}).get("apps") or [], "tasks": estimate["tasks"],
+                "model_hours": estimate["expected_hours"],
+                "approved_hours": review.hours if review.hours is not None else estimate["expected_hours"],
+                "note": review.note.strip(),
+            })
+        else:
+            withdrawn.append(item["id"])
+    storage.save_comparison_results(document_id, updated)
+    storage.delete_effort_history(withdrawn)
+    return {"updated": len(updated)}
+
+
+@app.get("/api/rfps/{document_id}/estimate")
+def read_estimate(document_id: str) -> dict[str, object]:
+    """Totals, breakdowns, app setup and client questions for the current estimates."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    items = storage.list_comparison_items(document_id)
+    settings = _estimate_settings(record)
+    setup = record.get("app_setup_estimate") or {}
+    context = _context_lines(document_id)
+    usage = effort_estimate.app_usage(items)
+    return {
+        "settings": settings,
+        "summary": _estimate_summary(record, items)
+        or effort_estimate.summarize(items, setup.get("apps") or {}, settings),
+        "app_setup": setup.get("apps") or {},
+        "app_setup_missing": effort_estimate.missing_setup(setup.get("apps") or {}),
+        "app_setup_stale": bool(setup) and setup.get("key") != effort_estimate.app_setup_key(usage, context),
+        "activities": effort_estimate.ACTIVITIES,
+        "history_size": storage.effort_history_count(),
+    }
+
+
+@app.put("/api/rfps/{document_id}/estimate-settings")
+def save_estimate_settings(document_id: str, settings: EstimateSettings) -> dict[str, object]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if any(not 0 <= value <= 200 for value in settings.allowances.values()):
+        raise HTTPException(status_code=422, detail="Allowances must be between 0 and 200 percent.")
+    if any(value < 0 for value in settings.app_hours.values()):
+        raise HTTPException(status_code=422, detail="App hours cannot be negative.")
+    cleaned = settings.model_dump()
+    storage.set_estimate_settings(document_id, cleaned)
+    return cleaned
+
+
+PROPOSAL_JOB = "proposal"
+PROPOSAL_DIR = storage.DATA_DIR / "proposals"
+TEMPLATE_PATH = storage.DATA_DIR / "templates" / "proposal_template.docx"
+_PLACEHOLDER_TOKEN = re.compile(r"\[ORG_\d+\]")
+
+
+class ProposalSettings(BaseModel):
+    client_name: str = Field(default="", max_length=200)
+    title: str = Field(default="", max_length=200)
+    currency: str = Field(default="", max_length=20)
+    day_rate: float | None = Field(default=None, gt=0, le=10_000_000)
+    team_size: float = Field(default=3, gt=0, le=100)
+    licence_users: int | None = Field(default=None, gt=0, le=1_000_000)
+
+
+def _guess_client_name(requirements: list[dict], replacements: dict[str, str]) -> str:
+    """The organisation most often named in the RFP's requirements is usually the client (local only)."""
+    counts: dict[str, int] = {}
+    for item in requirements:
+        for token in _PLACEHOLDER_TOKEN.findall(item.get("requirement_text") or ""):
+            counts[token] = counts.get(token, 0) + 1
+    if not counts:
+        return ""
+    return replacements.get(max(counts, key=counts.get), "")
+
+
+def _proposal_settings(record: dict, requirements: list[dict], replacements: dict[str, str]) -> dict:
+    saved = record.get("proposal_settings") or {}
+    settings = {**ProposalSettings().model_dump(), **saved}
+    if not settings["client_name"]:
+        settings["client_name"] = _guess_client_name(requirements, replacements)
+        settings["client_name_guessed"] = bool(settings["client_name"])
+    return settings
+
+
+def _estimate_summary(record: dict, items: list[dict]) -> dict | None:
+    """Totals for the estimate, plus the client questions merged by topic while they are current."""
+    if not any(item.get("estimate") for item in items):
+        return None
+    setup = record.get("app_setup_estimate") or {}
+    summary = effort_estimate.summarize(items, setup.get("apps") or {}, _estimate_settings(record))
+    stored = record.get("client_questions") or {}
+    current = bool(stored) and stored.get("key") == effort_estimate.questions_key(summary["client_questions"])
+    summary["merged_questions"] = stored.get("questions") if current else None
+    summary["merged_questions_stale"] = bool(stored) and not current
+    return summary
+
+
+def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> None:
+    """Background job: plan the outline, write the AI sections (cached), build the DOCX files."""
+    try:
+        storage.update_job(job_id, status="running", message="Collecting reviewed data")
+        record = storage.get_document(document_id)
+        requirements = storage.list_requirements(document_id)
+        items = storage.list_comparison_items(document_id)
+        replacements = storage.get_extraction_metadata(document_id).get("redaction_map") or {}
+        library = storage.get_library()
+        settings = _proposal_settings(record, requirements, replacements)
+        state = record.get("proposal_state") or {}
+        api_key = os.environ["GROQ_API_KEY"]
+        model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+        version = odoo_catalog.docs_version()
+
+        inputs = proposal.outline_inputs(requirements)
+        key = proposal.outline_key(inputs)
+        if state.get("outline_key") == key and state.get("outline") and not rewrite:
+            outline = state["outline"]
+        else:
+            storage.update_job(job_id, message="Planning the outline from the RFP's instructions")
+            outline = proposal.plan_outline(inputs, api_key=api_key, model=model)
+
+        # Rows rejected in the classification review are left out of the proposal entirely.
+        excluded = [item for item in items if effort_estimate.is_excluded(item)]
+        items = [item for item in items if not effort_estimate.is_excluded(item)]
+        summary = _estimate_summary(record, items)
+        plan = proposal.phase_plan(summary, float(settings["team_size"])) if summary else []
+        facts = proposal.build_facts(items, requirements, summary, plan, version)
+        facts_text = proposal.facts_text(facts)
+        context_lines = facts["context"] + facts["services_requested"]
+
+        requests = proposal.section_requests(outline, library)
+        previous = state.get("written") or {}
+        written, pending = {}, []
+        for request in requests:
+            request_key = proposal.writing_key(request, facts_text)
+            old = previous.get(request["id"])
+            if old and old.get("key") == request_key and not rewrite:
+                written[request["id"]] = old
+            else:
+                pending.append({**request, "key": request_key})
+        licence = state.get("licence")
+        storage.update_job(job_id, total=len(pending) + 2, progress=1,
+                           message=f"Writing {len(pending)} section(s)")
+        if pending:
+            fresh, found = proposal.write_sections(pending, facts_text, context_lines,
+                                                   api_key=api_key, model=model, version=version)
+            for request in pending:
+                written[request["id"]] = {**fresh[request["id"]], "key": request["key"]}
+            licence = found or (None if rewrite else licence)
+
+        storage.update_job(job_id, progress=len(pending) + 1, message="Building the documents")
+        enterprise = any((item.get("classification") or {}).get("edition") == "enterprise"
+                         for item in items if effort_estimate.item_fit(item))
+        notes = proposal.review_notes(outline=outline, items=items, requirements=requirements, summary=summary,
+                                      written=written, library=library, settings=settings, licence=licence)
+        if excluded:
+            notes.append(f"{len(excluded)} requirement(s) were rejected in the classification review and are left "
+                         "out: " + ", ".join(str(item.get("requirement_id")) for item in excluded))
+        if settings.get("client_name_guessed"):
+            notes.insert(0, f"Client name \u201c{settings['client_name']}\u201d was guessed from the RFP. Confirm it.")
+        draft = proposal.DraftInputs(
+            title=settings["title"] or "Odoo ERP implementation proposal",
+            client_name=settings["client_name"],
+            company_name=(library.get("company_name") or "").strip(),
+            outline=outline, items=items, summary=summary, plan=plan, written=written, library=library,
+            replacements=replacements, settings=settings,
+            licence_users=(licence or {}).get("count"),
+            edition_note=("Some cited features need Odoo Enterprise." if enterprise
+                          else "Odoo edition (Community or Enterprise) to be confirmed."),
+            review_notes=notes,
+        )
+        documents = proposal.build_documents(draft, TEMPLATE_PATH)
+        folder = PROPOSAL_DIR / document_id
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        files = {}
+        for kind, content in documents.items():
+            name = f"{kind}_{stamp}.docx"
+            (folder / name).write_bytes(content)
+            files[kind] = name
+        for old_file in folder.glob("*.docx"):
+            if old_file.name not in files.values():
+                old_file.unlink()
+        storage.set_proposal_state(document_id, {
+            "outline_key": key, "outline": outline, "written": written, "licence": licence, "files": files,
+            "notes": notes, "generated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        storage.update_job(
+            job_id, status="succeeded", progress=len(pending) + 2, message="Proposal draft ready",
+            result={"sections": len(outline["sections"]), "written": len(pending),
+                    "reused": len(requests) - len(pending), "review_notes": len(notes), "files": sorted(files),
+                    "outline_source": outline.get("source")},
+        )
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Proposal job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "drafting the proposal"))
+
+
+@app.post("/api/rfps/{document_id}/proposal", status_code=202)
+def draft_proposal(document_id: str, background_tasks: BackgroundTasks, rewrite: bool = False) -> dict[str, object]:
+    """Start (or return the running) proposal job. `rewrite=true` rewrites every AI section."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not os.environ.get("GROQ_API_KEY"):
+        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    items = storage.list_comparison_items(document_id)
+    if not any(effort_estimate.item_fit(item) for item in items):
+        raise HTTPException(status_code=422, detail="Approve at least one classification before drafting the proposal.")
+    job, created = storage.start_job(document_id, PROPOSAL_JOB, 2)
+    if created:
+        background_tasks.add_task(run_proposal_job, str(job["id"]), document_id, rewrite)
+    return {**_job_public(job), "created": created}
+
+
+@app.get("/api/rfps/{document_id}/proposal")
+def read_proposal(document_id: str) -> dict[str, object]:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    requirements = storage.list_requirements(document_id)
+    replacements = storage.get_extraction_metadata(document_id).get("redaction_map") or {}
+    state = record.get("proposal_state") or {}
+    written = {
+        key: {"text": requirements_extraction.restore_redactions(value.get("text"), replacements),
+              "flags": value.get("flags") or []}
+        for key, value in (state.get("written") or {}).items()
+    }
+    return {
+        "settings": _proposal_settings(record, requirements, replacements),
+        "outline": state.get("outline"),
+        "written": written,
+        "notes": state.get("notes") or [],
+        "files": state.get("files") or {},
+        "generated_at": state.get("generated_at"),
+        "template": TEMPLATE_PATH.is_file(),
+    }
+
+
+@app.get("/api/rfps/{document_id}/proposal/file")
+def download_proposal(document_id: str, kind: Literal["proposal", "commercial"] = "proposal") -> FileResponse:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    name = ((record.get("proposal_state") or {}).get("files") or {}).get(kind)
+    folder = (PROPOSAL_DIR / document_id).resolve()
+    path = (folder / name).resolve() if name else None
+    if not path or path.parent != folder or not path.is_file():
+        raise HTTPException(status_code=404, detail="No draft of this document yet.")
+    stem = Path(record["original_name"]).stem
+    return FileResponse(
+        path, filename=f"{kind.capitalize()} - {stem}.docx",
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+@app.put("/api/rfps/{document_id}/proposal-settings")
+def save_proposal_settings(document_id: str, settings: ProposalSettings) -> dict[str, object]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    cleaned = settings.model_dump()
+    storage.set_proposal_settings(document_id, cleaned)
+    return cleaned
+
+
+@app.get("/api/proposal-library")
+def read_library() -> dict[str, object]:
+    return {"keys": proposal.LIBRARY_KEYS, "entries": storage.get_library(), "template": TEMPLATE_PATH.is_file()}
+
+
+@app.put("/api/proposal-library")
+def save_library(entries: dict[str, str]) -> dict[str, int]:
+    unknown = sorted(set(entries) - set(proposal.LIBRARY_KEYS))
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown library entries: {', '.join(unknown)}.")
+    if any(len(value) > 50_000 for value in entries.values()):
+        raise HTTPException(status_code=422, detail="Each library entry is limited to 50,000 characters.")
+    storage.save_library({key: value.strip() for key, value in entries.items()})
+    return {"saved": len(entries)}
+
+
+@app.put("/api/proposal-template")
+async def upload_template(file: UploadFile = File(...)) -> dict[str, object]:
+    """A Word document whose styles, headers and footers every draft reuses; its body text is dropped."""
+    content = await file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="The template is limited to 20 MB.")
+    try:
+        from docx import Document
+
+        Document(io.BytesIO(content))
+    except Exception as error:
+        raise HTTPException(status_code=422, detail="This is not a readable .docx file.") from error
+    TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TEMPLATE_PATH.write_bytes(content)
+    return {"template": True}
+
+
+@app.delete("/api/proposal-template")
+def delete_template() -> dict[str, object]:
+    TEMPLATE_PATH.unlink(missing_ok=True)
+    return {"template": False}
+
+
+@app.get("/api/rfps/{document_id}/search-settings")
+def get_search_settings(document_id: str) -> dict[str, object]:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    available = odoo_catalog.available_localizations()
+    detected = odoo_catalog.detect_countries(str(record["extracted_text"]), available)
+    saved = record.get("client_countries")
+    return {
+        "countries": list(saved) if saved is not None else detected,
+        "saved": saved is not None,
+        "detected": detected,
+        "available": available,
+        "apps_in_catalog": len(odoo_catalog.app_catalog()),
+        "rerank_enabled": odoo_search.rerank_available(),
+        "rewrite_enabled": bool(os.environ.get("GROQ_API_KEY")),
+        **_index_status(),
+    }
+
+
+@app.put("/api/rfps/{document_id}/search-settings")
+def save_search_settings(document_id: str, settings: SearchSettings) -> dict[str, object]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    available = set(odoo_catalog.available_localizations())
+    unknown = sorted(set(settings.countries) - available)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"No Odoo localisation documentation for: {', '.join(unknown)}.")
+    storage.set_client_countries(document_id, sorted(set(settings.countries)))
+    return {"countries": sorted(set(settings.countries))}
+
+
+@app.post("/api/rfps/{document_id}/comparison-items/search-odoo", status_code=202)
+def search_odoo_evidence(
+    document_id: str, background_tasks: BackgroundTasks, all: bool = False
+) -> dict[str, object]:
+    """Start (or return the running) background search. `all=true` searches unchanged items again."""
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
     items = storage.list_comparison_items(document_id)
     if not items:
         raise HTTPException(status_code=422, detail="Prepare comparison items first.")
-    with storage.connect() as connection:
-        indexed = connection.execute(
-            "SELECT count(*) AS n FROM odoo_doc_chunks WHERE embedding_model = %s",
-            (embeddings.MODEL_ID,),
-        ).fetchone()["n"]
-    if not indexed:
-        raise HTTPException(status_code=409, detail=f"Odoo documentation embeddings for {embeddings.MODEL_ID} are not prepared yet. Run `docker compose exec api python -m api.odoo_docs_embed` after setting its API key.")
-
-    try:
-        query_vectors = embeddings.embed_texts(
-            [item["comparison_text"] for item in items], input_type="search_query"
+    if not _index_status()["embedded_chunks"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Odoo documentation embeddings for {embeddings.MODEL_ID} are not prepared yet. "
+                   "Run `docker compose exec api python -m api.odoo_docs_embed` after setting its API key.",
         )
-    except embeddings.EmbeddingConfigurationError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    except embeddings.EmbeddingProviderError as error:
-        logger.warning("Hosted embedding request failed: %s", error)
-        raise HTTPException(status_code=502, detail=str(error)) from error
+    _ensure_no_other_job(document_id, SEARCH_JOB)
+    job, created = storage.start_job(document_id, SEARCH_JOB, len(items))
+    if created:
+        background_tasks.add_task(run_odoo_search_job, str(job["id"]), document_id, all)
+    return {**_job_public(job), "created": created}
 
-    results = []
-    try:
-        with storage.connect() as connection:
-            for item, query_vector in zip(items, query_vectors):
-                rows = connection.execute(
-                    """WITH query_input AS (
-                           SELECT %s::vector AS query_vector,
-                                  query_terms,
-                                  (SELECT to_tsquery('simple', string_agg(quote_literal(term), ' | '))
-                                   FROM unnest(query_terms) AS lexemes(term)) AS keyword_query
-                           FROM (SELECT tsvector_to_array(to_tsvector('english', %s)) AS query_terms) terms
-                       ), semantic_hits AS (
-                           SELECT c.chunk_id,
-                                  row_number() OVER (ORDER BY c.embedding <=> q.query_vector) AS semantic_rank,
-                                  1 - (c.embedding <=> q.query_vector) AS semantic_score
-                           FROM odoo_doc_chunks c CROSS JOIN query_input q
-                           WHERE c.embedding_model = %s
-                           ORDER BY c.embedding <=> q.query_vector
-                           LIMIT %s
-                       ), keyword_hits AS (
-                           SELECT c.chunk_id, matched.matching_terms,
-                                  matched.matching_terms::float / cardinality(q.query_terms) AS keyword_overlap,
-                                  row_number() OVER (
-                                      ORDER BY matched.matching_terms DESC,
-                                               ts_rank_cd(c.search_vector, q.keyword_query) DESC, c.chunk_id
-                                  ) AS keyword_rank,
-                                  ts_rank_cd(c.search_vector, q.keyword_query) AS keyword_score
-                           FROM odoo_doc_chunks c CROSS JOIN query_input q
-                           CROSS JOIN LATERAL (
-                               SELECT cardinality(ARRAY(
-                                   SELECT term FROM unnest(q.query_terms) AS query_lexemes(term)
-                                   INTERSECT
-                                   SELECT term FROM unnest(tsvector_to_array(c.search_vector)) AS chunk_lexemes(term)
-                               )) AS matching_terms
-                           ) matched
-                           WHERE q.keyword_query IS NOT NULL
-                             AND c.search_vector @@ q.keyword_query
-                             AND cardinality(q.query_terms) > 0
-                             AND matched.matching_terms >= CASE
-                                   WHEN cardinality(q.query_terms) <= 2 THEN 1
-                                   ELSE 2
-                                 END
-                           ORDER BY matched.matching_terms DESC,
-                                    ts_rank_cd(c.search_vector, q.keyword_query) DESC, c.chunk_id
-                           LIMIT %s
-                       ), semantic_best AS (
-                           SELECT max(semantic_score) AS best_semantic_score FROM semantic_hits
-                       )
-                       SELECT c.chunk_id, p.title, p.source_url, c.heading_path, c.content,
-                              s.semantic_rank, s.semantic_score,
-                              k.keyword_rank, k.keyword_score, k.matching_terms, k.keyword_overlap,
-                              sb.best_semantic_score,
-                              COALESCE(1.0 / (%s + s.semantic_rank), 0.0)
-                                + COALESCE(1.0 / (%s + k.keyword_rank), 0.0) AS rrf_score
-                       FROM odoo_doc_chunks c
-                       JOIN odoo_doc_pages p USING(page_id)
-                       CROSS JOIN semantic_best sb
-                       LEFT JOIN semantic_hits s USING(chunk_id)
-                       LEFT JOIN keyword_hits k USING(chunk_id)
-                       WHERE s.chunk_id IS NOT NULL OR k.chunk_id IS NOT NULL
-                       ORDER BY rrf_score DESC, COALESCE(s.semantic_score, 0.0) DESC
-                       LIMIT %s""",
-                    (embeddings.vector_literal(query_vector), item["comparison_text"],
-                     embeddings.MODEL_ID, ODOO_SEMANTIC_CANDIDATE_LIMIT,
-                     ODOO_KEYWORD_CANDIDATE_LIMIT, ODOO_RRF_K, ODOO_RRF_K,
-                     ODOO_EVIDENCE_RETURN_LIMIT),
-                ).fetchall()
-                evidence = [{
-                    "chunk_id": row["chunk_id"],
-                    "title": row["title"],
-                    "source_url": row["source_url"],
-                    "heading_path": row["heading_path"],
-                    "excerpt": row["content"],
-                    "semantic_rank": int(row["semantic_rank"]) if row["semantic_rank"] is not None else None,
-                    "semantic_score": float(row["semantic_score"]) if row["semantic_score"] is not None else None,
-                    "keyword_rank": int(row["keyword_rank"]) if row["keyword_rank"] is not None else None,
-                    "keyword_score": float(row["keyword_score"]) if row["keyword_score"] is not None else None,
-                    "keyword_matching_terms": int(row["matching_terms"]) if row["matching_terms"] is not None else None,
-                    "keyword_overlap": float(row["keyword_overlap"]) if row["keyword_overlap"] is not None else None,
-                    "rrf_score": float(row["rrf_score"]),
-                } for row in rows]
-                item["odoo_evidence"] = evidence
-                best_score = float(rows[0]["best_semantic_score"]) if rows and rows[0]["best_semantic_score"] is not None else None
-                top_fused_semantic_score = evidence[0]["semantic_score"] if evidence else None
-                item["best_semantic_score"] = best_score
-                item["top_fused_semantic_score"] = top_fused_semantic_score
-                item["comparison_status"] = (
-                    "retrieval_candidate"
-                    if top_fused_semantic_score is not None and top_fused_semantic_score >= ODOO_EVIDENCE_MIN_SCORE
-                    else "weak_retrieval_similarity" if top_fused_semantic_score is not None
-                    else "keyword_only_match" if evidence
-                    else "no_retrieved_match"
-                )
-                # Retrieval finds related documentation; a future comparison step assesses fit.
-                item["fit_status"] = None
-                results.append(item)
-    except psycopg.Error as error:
-        raise HTTPException(status_code=503, detail="Odoo documentation search index is unavailable. Run the documentation ingest step.") from error
-    storage.save_comparison_results(document_id, results)
-    candidate_count = sum(item["comparison_status"] == "retrieval_candidate" for item in results)
-    return {
-        "items": results,
-        "count": len(results),
-        "retrieval_candidate_count": candidate_count,
-        "weak_retrieval_count": sum(item["comparison_status"] == "weak_retrieval_similarity" for item in results),
-        "keyword_only_count": sum(item["comparison_status"] == "keyword_only_match" for item in results),
-        "no_retrieved_match_count": sum(item["comparison_status"] == "no_retrieved_match" for item in results),
-        "similarity_threshold": ODOO_EVIDENCE_MIN_SCORE,
-        "status_basis": "top_fused_passage_semantic_score",
-    }
+
+@app.get("/api/jobs/{job_id}")
+def read_job(job_id: str) -> dict[str, object]:
+    job = storage.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return _job_public(job)
+
+
+@app.get("/api/rfps/{document_id}/jobs/latest")
+def read_latest_job(document_id: str, kind: str = SEARCH_JOB) -> dict[str, object] | None:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    job = storage.latest_job(document_id, kind)
+    return _job_public(job) if job else None
 
 
 @app.get("/api/rfps/{document_id}/requirements/redacted-preview")

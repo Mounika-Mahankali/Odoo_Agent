@@ -15,6 +15,9 @@ from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
 
+from api.odoo_catalog import classify_doc_url
+from api.text_cleanup import repair_text
+
 BASE = "https://www.odoo.com/documentation/20.0/"
 HOST = "www.odoo.com"
 UA = "OdooAgentKnowledgeCrawler/1.0"
@@ -38,8 +41,12 @@ def fetch_html(url: str) -> str:
                 if content_type != "text/html":
                     raise ValueError(f"Skipped non-HTML response ({content_type})")
                 body = response.read()
-                charset = response.headers.get_content_charset() or "utf-8"
-                return body.decode(charset, errors="replace")
+                # The documentation is UTF-8; trusting a wrong header charset garbles dashes and quotes.
+                try:
+                    return body.decode("utf-8")
+                except UnicodeDecodeError:
+                    charset = response.headers.get_content_charset() or "utf-8"
+                    return repair_text(body.decode(charset, errors="replace"))
         except HTTPError as error:
             if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise
@@ -103,8 +110,10 @@ def extract_page(url: str, html: str) -> tuple[dict, list[str]]:
     path = [p for p in urlparse(url).path.split("/") if p]
     # Remove structural URL prefixes while preserving the discovered hierarchy.
     section_path = path[3:-1] if len(path) > 3 and path[2] in {"applications", "developer"} else (path[2:-1] if len(path) > 2 else [])
-    application = section_path[0] if section_path and path[2] == "applications" else None
-    record = {"title": title, "application": application,
+    # The app is the segment after the category (applications/<category>/<app>/...).
+    location = classify_doc_url(url)
+    record = {"title": title, "application": location.app, "doc_area": location.area,
+              "app_category": location.category, "localization": location.localization,
               "version": "20.0", "section_path": section_path, "content": "\n\n".join(parts),
               "source_url": url, "crawl_status": "ok"}
     return record, links

@@ -1,0 +1,48 @@
+{"id": "E01", "module": "FINANCIAL ACCOUNTING", "text": "General Ledger (GL)", "type": "functional", "expected": ["accounting"]}
+{"id": "E02", "module": "FINANCIAL ACCOUNTING", "text": "Accounts Payable (AP)", "type": "functional", "expected": ["accounting", "purchase"]}
+{"id": "E03", "module": "FINANCIAL ACCOUNTING", "text": "Asset Management (AM)", "type": "functional", "expected": ["accounting"]}
+{"id": "E04", "module": "FINANCIAL ACCOUNTING", "text": "Expense Management", "type": "functional", "expected": ["expenses"]}
+{"id": "E05", "module": "CONTROLLING", "text": "Cost Centres", "type": "functional", "expected": ["accounting"]}
+{"id": "E06", "module": "CONTROLLING", "text": "Budget Upload", "type": "functional", "expected": ["accounting", "spreadsheet"]}
+{"id": "E07", "module": "MATERIALS MANAGEMENT", "text": "Procurement Purchase Requisition", "type": "functional", "expected": ["purchase"]}
+{"id": "E08", "module": "MATERIALS MANAGEMENT", "text": "Outline Agreement", "type": "functional", "expected": ["purchase"]}
+{"id": "E09", "module": "MATERIALS MANAGEMENT", "text": "Info Records", "type": "functional", "expected": ["purchase"]}
+{"id": "E10", "module": "MATERIALS MANAGEMENT", "text": "Vendor Evaluation", "type": "functional", "expected": ["purchase"]}
+{"id": "E11", "module": "MATERIALS MANAGEMENT", "text": "Invoice Verification", "type": "functional", "expected": ["purchase", "accounting"]}
+{"id": "E12", "module": "INVENTORY MANAGEMENT", "text": "Goods Receipting", "type": "functional", "expected": ["inventory", "purchase"]}
+{"id": "E13", "module": "INVENTORY MANAGEMENT", "text": "Physical Inventory", "type": "functional", "expected": ["inventory"]}
+{"id": "E14", "module": "PLANT MAINTENANCE", "text": "Equipment Maintenance", "type": "functional", "expected": ["maintenance"]}
+{"id": "E15", "module": "QUALITY", "text": "Quality inspection of incoming material with test results", "type": "functional", "expected": ["quality"]}
+{"id": "E16", "module": "HUMAN RESOURCES", "text": "Employee Self Service (ESS)", "type": "functional", "expected": ["employees", "time_off", "attendances", "expenses"]}
+{"id": "E17", "module": "HUMAN RESOURCES", "text": "Time Management (TM) & Leave Admin (LA)", "type": "functional", "expected": ["time_off", "attendances"]}
+{"id": "E18", "module": "HUMAN RESOURCES", "text": "Performance Management (PM)", "type": "functional", "expected": ["appraisals"]}
+{"id": "E19", "module": "HUMAN RESOURCES", "text": "Payroll (PY)", "type": "functional", "expected": ["payroll"]}
+{"id": "E20", "module": "HUMAN RESOURCES", "text": "Training & Event (TE)", "type": "functional", "expected": ["elearning", "events", "employees"]}
+{"id": "E21", "module": "HUMAN RESOURCES", "text": "Recruitment of candidates through job portals", "type": "functional", "expected": ["recruitment"]}
+{"id": "E22", "module": "CUSTOMER RELATIONSHIP MANAGEMENT", "text": "Lead And Contact Management", "type": "functional", "expected": ["crm"]}
+{"id": "E23", "module": "CUSTOMER RELATIONSHIP MANAGEMENT", "text": "Opportunity Management", "type": "functional", "expected": ["crm"]}
+{"id": "E24", "module": "FIELD SERVICE", "text": "Onsite Service Management", "type": "functional", "expected": ["field_service", "planning", "helpdesk", "project"]}
+{"id": "E25", "module": "FIELD SERVICE", "text": "Annual Maintenance Contracts", "type": "functional", "expected": ["subscriptions", "helpdesk", "field_service"]}
+{"id": "E26", "module": "SALES", "text": "Quotation To Invoice Process", "type": "functional", "expected": ["sales"]}
+{"id": "E27", "module": "SALES", "text": "Returns", "type": "functional", "expected": ["sales", "inventory"]}
+{"id": "E28", "module": "MARKETING", "text": "Email Marketing", "type": "functional", "expected": ["email_marketing"]}
+{"id": "E29", "module": "MARKETING", "text": "Survey", "type": "functional", "expected": ["surveys"]}
+{"id": "E30", "module": "MARKETING", "text": "Social Marketing", "type": "functional", "expected": ["social_marketing"]}
+{"id": "E31", "module": "PROJECTS", "text": "WBS And Tasks Level Tracking", "type": "functional", "expected": ["project"]}
+{"id": "E32", "module": "PROJECTS", "text": "Project Budgeting And Resource Planning", "type": "functional", "expected": ["project", "planning", "accounting"]}
+{"id": "E33", "module": "CUSTOMER HELPDESK", "text": "Customer Requests Management, Tracking, Prioritizing And Solving", "type": "functional", "expected": ["helpdesk"]}
+{"id": "E34", "module": "REPORTING & ANALYTICS", "text": "Management dashboards", "type": "reporting", "expected": ["dashboards", "spreadsheet"]}
+{"id": "E35", "module": "REPORTING & ANALYTICS", "text": "Sales forecasting", "type": "reporting", "expected": ["crm", "sales"]}
+{"id": "E36", "module": null, "text": "The solution must require review and formal approval of RFQs before quotations are sent.", "type": "functional", "expected": ["purchase", "sales", "studio"]}
+{"id": "E37", "module": null, "text": "The solution must require approval before customer, vendor or product master data is changed or archived.", "type": "functional", "expected": ["studio", "approval_rules", "contacts"]}
+{"id": "E38", "module": null, "text": "The solution must link sales orders to the purchase requisitions raised for them.", "type": "functional", "expected": ["purchase", "sales", "inventory", "manufacturing"]}
+{"id": "E39", "module": null, "text": "The solution must give the sales team real-time visibility of dispatch status for each order.", "type": "functional", "expected": ["inventory", "sales"]}
+{"id": "E40", "module": null, "text": "The solution must book a warranty provision when a customer invoice is posted.", "type": "functional", "expected": ["accounting"]}
+{"id": "E41", "module": null, "text": "Integration with SAP SuccessFactors for employee master data", "type": "integration", "expected": ["integrations", "developer", "employees"]}
+{"id": "E42", "module": null, "text": "Integration of biometric attendance devices", "type": "integration", "expected": ["attendances", "iot"]}
+{"id": "E43", "module": null, "text": "Two-factor authentication for all users", "type": "security", "expected": ["users"]}
+{"id": "E44", "module": null, "text": "Multi-entity setup for three legal entities with consolidated reporting", "type": "functional", "expected": ["companies", "accounting"]}
+{"id": "E45", "module": null, "text": "GST e-invoicing compliance", "type": "functional", "expected": ["fiscal_localizations", "india"]}
+{"id": "E46", "module": "FINANCIAL ACCOUNTING", "text": "Digital Signatures", "type": "functional", "expected": ["sign"]}
+{"id": "E47", "module": "INVENTORY MANAGEMENT", "text": "Barcode scanning at goods receipt", "type": "functional", "expected": ["barcode", "inventory"]}
+{"id": "E48", "module": null, "text": "Migration of open balances and master data from the legacy system", "type": "data_migration", "expected": ["export_import_data", "accounting", "upgrade", "administration"]}

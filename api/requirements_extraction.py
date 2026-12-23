@@ -32,7 +32,8 @@ RECORD_KINDS: dict[str, str] = {
     ),
     "project_context": (
         "background, objectives, organisation structure, current systems and scope descriptions that "
-        "do not ask for anything specific."
+        "do not ask for anything specific. Business goals and expected benefits (lower costs, one source "
+        "of truth, scalability, efficiency) belong here, not under requirement."
     ),
     "commercial_term": (
         "contract duration, pricing format, payment, legal terms, liability, confidentiality, "
@@ -76,7 +77,7 @@ _NER_WINDOW_CHARS = 200_000
 
 class RequirementCandidate(BaseModel):
     # Ignore extra keys: one unexpected field from the model must not discard a whole batch.
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", coerce_numbers_to_str=True)
 
     source_requirement_id: str | None = None
     requirement_text: str = Field(min_length=1)
@@ -94,7 +95,7 @@ class RequirementCandidate(BaseModel):
 
 
 class RequirementBatch(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", coerce_numbers_to_str=True)
 
     items: list[RequirementCandidate] = Field(default_factory=list)
     coverage_gaps: list[str] = Field(default_factory=list)
@@ -505,7 +506,9 @@ def extract_requirement_candidates(
     if not chunks:
         return [], []
 
-    client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1", timeout=120, max_retries=2)
+    from api.llm import GROQ_BASE_URL, GroqClient
+
+    client = GroqClient(api_key, client=OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, timeout=120, max_retries=2))
     system_prompt = _system_prompt()
     full_text_by_index = {int(block["source_index"]): _comparison_text(str(block["text"])) for block in redacted_blocks}
 

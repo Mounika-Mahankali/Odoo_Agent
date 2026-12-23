@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path
 
+from api.text_cleanup import repair_text
+
 ROOT = Path(os.environ.get("ODOO_KB_DIR", "/data/knowledge_base"))
 PAGES = ROOT / "odoo-20.0-pages.jsonl"
 CHUNKS = ROOT / "odoo-20.0-chunks.jsonl"
@@ -15,6 +17,8 @@ OVERLAP_CHARS = int(os.environ.get("ODOO_KB_CHUNK_OVERLAP", "180"))
 
 
 def make_chunks(page: dict) -> list[dict]:
+    # Repair pages crawled with the wrong character set before chunking and hashing.
+    page = {**page, "title": repair_text(page.get("title", "")), "content": repair_text(page.get("content", ""))}
     units = [line.strip() for line in page.get("content", "").splitlines() if line.strip()]
     result, buffer, headings = [], [], []
     size = 0
