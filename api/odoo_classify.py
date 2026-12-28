@@ -129,7 +129,7 @@ Rules:
 5. edition: "enterprise" only if a cited passage says the feature needs Odoo Enterprise; "community" only if a
    passage says it is available in Community; otherwise "unknown".
 6. confidence: 0 to 1.
-7. Tokens like [ORG_1] or [PERSON_2] replace redacted names. Keep them as they are.
+7. Tokens like [ORG_1], [PERSON_2] or [EMAIL_1] replace redacted names and contacts. Keep them as they are.
 
 Return one JSON object only:
 {{"items":[{{"id":string,"fit":string,"apps":[string],"citations":[{{"passage":number,"quote":string}}],

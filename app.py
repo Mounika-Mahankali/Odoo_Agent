@@ -10,6 +10,7 @@ import streamlit as st
 
 
 API_URL = os.environ.get("API_BASE_URL", "http://localhost:8000").rstrip("/")
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 MAX_FILE_MB = int(os.environ.get("RFP_MAX_UPLOAD_MB", "100"))
 REVIEW_STATUSES = ["pending_review", "approved", "rejected"]
 
@@ -91,7 +92,7 @@ def render_extraction_controls(document_id: str, groq_configured: bool, replace_
     redactions = preview.get("redactions", [])
     kept_terms = preview.get("kept_terms", [])
     st.caption(
-        f"{len(redactions)} name(s) masked locally. {len(kept_terms)} capitalised term(s) were kept because "
+        f"{len(redactions)} name(s) and contact(s) masked locally. {len(kept_terms)} capitalised term(s) were kept because "
         "they read as ordinary business vocabulary. Check both lists before sending."
     )
     col_masked, col_kept = st.columns(2)
@@ -969,7 +970,8 @@ def render_library() -> None:
     with st.expander("Company library and Word template (shared by every proposal)"):
         st.caption(
             "Write these once; every proposal reuses them word for word. They are never sent to the LLM. "
-            "Empty entries appear in the draft as highlighted placeholders."
+            "Empty entries appear in the draft as highlighted placeholders. The company's own library ships with "
+            "the app (api/defaults/company_library.json) and fills empty entries on start; edits here are kept."
         )
         try:
             library = requests.get(f"{API_URL}/api/proposal-library", timeout=10).json()
@@ -989,25 +991,49 @@ def render_library() -> None:
         ):
             st.success("Library saved.")
         st.markdown("**Word template**")
-        st.caption("Upload a past proposal or a branded .docx: its styles, headers and footers are reused and its "
-                   "body text is dropped.")
-        if library.get("template"):
-            st.caption("A template is in use.")
-            if st.button("Remove template", key="remove-template"):
+        st.caption("Upload a branded .docx (its styles, headers and footers are reused, its body text dropped) or a "
+                   "past proposal as PDF: page size, margins, header, footer, cover logo and fonts are copied "
+                   "into a Word template.")
+        source = library.get("template")
+        if source:
+            st.caption("In use: " + ("the template you uploaded." if source == "uploaded"
+                                     else "the company template that ships with the app (api/defaults)."))
+            try:
+                current = requests.get(f"{API_URL}/api/proposal-template", timeout=30)
+                if current.ok:
+                    st.download_button("Download the template in use", current.content,
+                                       file_name="proposal_template.docx", key="download-template",
+                                       mime=DOCX_MIME)
+            except requests.RequestException:
+                pass
+            if source == "uploaded" and st.button("Remove uploaded template", key="remove-template"):
                 requests.delete(f"{API_URL}/api/proposal-template", timeout=10)
                 st.rerun()
-        upload = st.file_uploader("Template (.docx)", type=["docx"], key="template-upload")
+        upload = st.file_uploader("Template (.docx or .pdf)", type=["docx", "pdf"], key="template-upload")
         if upload is not None and st.button("Use this template", key="save-template"):
+            is_pdf = upload.name.lower().endswith(".pdf")
             saved = requests.put(
                 f"{API_URL}/api/proposal-template",
-                files={"file": (upload.name, upload.getvalue(),
-                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
-                timeout=60,
+                files={"file": (upload.name, upload.getvalue(), "application/pdf" if is_pdf else DOCX_MIME)},
+                timeout=120,
             )
             if saved.status_code >= 400:
                 st.error(error_detail(saved, "Could not use this template."))
             else:
+                st.session_state["template-extracted"] = saved.json().get("extracted")
                 st.rerun()
+        extracted = st.session_state.get("template-extracted")
+        if extracted:
+            st.success("Template built from the PDF. Check what was copied; header or footer text that names a "
+                       "past client should be removed (download the template, edit it in Word, upload it again).")
+            st.json(extracted, expanded=False)
+
+
+EDITION_OPTIONS = {"": "To be confirmed", "community": "Community", "enterprise": "Enterprise"}
+HOSTING_OPTIONS = {"": "To be confirmed", "odoo_online": "Odoo Online (SaaS)", "odoo_sh": "Odoo.sh",
+                   "on_premise": "On-premise", "partner_cloud": "Cloud hosting managed by us"}
+STRUCTURE_OPTIONS = {"company": "Our standard structure (RFP requests placed in it)",
+                     "rfp": "The structure the RFP prescribes"}
 
 
 def render_proposal(document_id: str, items: list[dict]) -> None:
@@ -1015,10 +1041,11 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
         st.caption("Approve classifications first. The draft uses only reviewed data.")
         return
     st.caption(
-        "The outline follows what the RFP asks the proposal to contain (or a standard outline). Tables come from "
-        "the reviewed data, company sections from the library, and the remaining text is written by the LLM from "
-        "the extracted facts; figures not found in those facts are flagged. Names are restored only in the file. "
-        "The first page lists what still needs a human."
+        "The draft follows our standard proposal structure (api/defaults/proposal_blueprint.json), with the RFP's "
+        "requests placed in it, or the structure the RFP prescribes. Tables, the plan and the costs come from the "
+        "reviewed data, company sections and module feature tables from the library, and the remaining text is "
+        "written by the LLM from the extracted facts; figures not found in those facts are flagged. Names are "
+        "restored only in the file. The last page lists what still needs a human."
     )
     render_library()
     try:
@@ -1033,7 +1060,9 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
                                        key=f"proposal-client-{document_id}")
         if settings.get("client_name_guessed"):
             col_a.caption("Guessed from the RFP. Check it and save.")
-        title = col_b.text_input("Title", value=settings["title"] or "Odoo ERP implementation proposal",
+        legacy_title = settings["title"] in ("", "Odoo ERP implementation proposal")
+        title = col_b.text_input("Title", value="" if legacy_title else settings["title"],
+                                 placeholder="Empty: the title in our standard structure",
                                  key=f"proposal-title-{document_id}")
         col_c, col_d, col_e, col_f = st.columns(4)
         currency = col_c.text_input("Currency", value=settings["currency"], key=f"proposal-currency-{document_id}",
@@ -1047,10 +1076,55 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
         users = col_f.number_input("Odoo users (optional)", min_value=0, value=int(settings["licence_users"] or 0),
                                    key=f"proposal-users-{document_id}",
                                    help="0 uses the number stated in the RFP, if any.")
+        details = payload.get("client_details") or []
+        if details:
+            with st.expander(f"Client details found in the RFP ({len(details)}): stored locally, never sent to Groq"):
+                st.caption("Masked before extraction and kept in this database. Copy the client name and contact "
+                           "from here; the draft restores every masked name, e-mail and phone in the file. "
+                           "E-mails and phones are kept only for RFPs extracted after this was added.")
+                st.dataframe([{"Kind": row["kind"], "Value": row["value"], "Mentions": row["mentions"]}
+                              for row in details], hide_index=True, width="stretch")
+        client_contact = st.text_area("Client contact (cover page, under the client's name; only used locally)",
+                                      value=settings.get("client_contact") or "", height=70,
+                                      key=f"proposal-contact-{document_id}",
+                                      help="One line each, for example: name, role, e-mail.")
+        col_g, col_h, col_i = st.columns([1, 1, 2])
+        edition = col_g.selectbox("Odoo edition", list(EDITION_OPTIONS), format_func=EDITION_OPTIONS.get,
+                                  index=list(EDITION_OPTIONS).index(settings.get("edition") or ""),
+                                  key=f"proposal-edition-{document_id}",
+                                  help="Used in the text, the assumptions and the subscription table.")
+        hosting = col_h.selectbox("Hosting", list(HOSTING_OPTIONS), format_func=HOSTING_OPTIONS.get,
+                                  index=list(HOSTING_OPTIONS).index(settings.get("hosting") or ""),
+                                  key=f"proposal-hosting-{document_id}")
+        prepared_by = col_i.text_area("Prepared by (cover page; only used locally)",
+                                      value=settings.get("prepared_by") or "", height=90,
+                                      key=f"proposal-prepared-{document_id}",
+                                      help="One line each: name, role, email.")
+        col_j, col_k, col_l = st.columns([2, 1, 1])
+        structure = col_j.radio("Proposal structure", list(STRUCTURE_OPTIONS), format_func=STRUCTURE_OPTIONS.get,
+                                index=list(STRUCTURE_OPTIONS).index(settings.get("structure") or "company"),
+                                key=f"proposal-structure-{document_id}",
+                                help="Our structure is the company's standard proposal; chapters the RFP asks for "
+                                     "that it lacks are added after it.")
+        licence_price = col_k.number_input("Licence price per user per year (optional)", min_value=0.0,
+                                           value=float(settings.get("licence_price") or 0), step=100.0,
+                                           key=f"proposal-licence-price-{document_id}")
+        hosting_price = col_l.number_input("Hosting cost per year (optional)", min_value=0.0,
+                                           value=float(settings.get("hosting_price") or 0), step=1000.0,
+                                           key=f"proposal-hosting-price-{document_id}")
+        options = payload.get("app_options") or []
+        chosen = [app for app in settings.get("modules") or [] if app in options]
+        modules = st.multiselect(
+            "Modules chapter (empty: derived from the approved verdicts)", options, default=chosen,
+            format_func=lambda app: app.replace("_", " ").title(), key=f"proposal-modules-{document_id}",
+            help="Last draft listed: " + (", ".join(app.replace("_", " ").title()
+                                                   for app in payload.get("modules") or []) or "nothing yet"))
         if st.button("Save settings", key=f"save-proposal-settings-{document_id}") and put_json(
             f"/api/rfps/{document_id}/proposal-settings",
             {"client_name": client_name, "title": title, "currency": currency, "day_rate": day_rate or None,
-             "team_size": team_size, "licence_users": users or None},
+             "team_size": team_size, "licence_users": users or None, "edition": edition, "hosting": hosting,
+             "prepared_by": prepared_by, "client_contact": client_contact, "structure": structure,
+             "licence_price": licence_price or None, "hosting_price": hosting_price or None, "modules": modules},
             "Could not save the settings.",
         ):
             st.rerun()
@@ -1082,8 +1156,7 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
             continue
         column.download_button(
             f"Download {'proposal' if kind == 'proposal' else 'commercial proposal'} (.docx)", content,
-            file_name=f"{kind}.docx", key=f"download-{kind}-{document_id}",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            file_name=f"{kind}.docx", key=f"download-{kind}-{document_id}", mime=DOCX_MIME,
         )
     notes = payload.get("notes") or []
     if notes:

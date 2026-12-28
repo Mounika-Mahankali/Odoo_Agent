@@ -1,0 +1,1208 @@
+{
+ "crm": {
+  "title": "Customer Relationship Management (CRM)",
+  "features": [
+   [
+    "Inbound Leads",
+    "Automatically create leads from emails, website visitors etc. ( For this the Website needs to be developed with odoo or integration of existing website through the code level integration )"
+   ],
+   [
+    "Predictive Lead Scoring",
+    "Compute the probability of success based on various criteria."
+   ],
+   [
+    "Deduplication",
+    "Receive suggestions to merge leads when converting a lead into an opportunity. Automatically create contacts based on leads."
+   ],
+   [
+    "Assignation Rules",
+    "Define rules to assign leads to the appropriate sales team or salesperson based on quotas and segments."
+   ],
+   [
+    "Pipeline Management",
+    "Gain a clear overview of the opportunity pipeline with a drag-and-drop interface. Set up specific stages for each sales team and analyze lost reasons to improve sales effectiveness."
+   ],
+   [
+    "Customize Stages",
+    "Add descriptions to stages to customize the pipeline."
+   ],
+   [
+    "Plan Next Actions",
+    "Plan next actions and schedule daily work based on the most important opportunities and tasks."
+   ],
+   [
+    "Address Book",
+    "Maintain a clear address book shared among salespersons."
+   ],
+   [
+    "Multi-Address",
+    "Manage multiple addresses and contacts for a single company."
+   ],
+   [
+    "Full History",
+    "Access the complete history of activities attached to any customer, including opportunities, orders, invoices, and total due amounts."
+   ],
+   [
+    "Reports & Dashboards",
+    "Get reports on sales performance, leads       "
+   ]
+  ],
+  "image": "images/apps/crm.jpg"
+ },
+ "sales": {
+  "title": "Sales",
+  "features": [
+   [
+    "Quotation Builder",
+    "Create quotes using predefined products, price lists, and templates."
+   ],
+   [
+    "Quotation Templates",
+    "Design and reuse custom quotation templates."
+   ],
+   [
+    "Pro Forma Invoicing",
+    "Send pro forma invoices to customers."
+   ],
+   [
+    "Electronic Signature",
+    "Use Odoo eSign to easily get signatures on NDAs, contracts, or any PDF document."
+   ],
+   [
+    "Product Variant Entry",
+    "Add product variants to sales orders using a grid displaying all possible combinations of a product's attributes (e.g., sizes, model, capacity , etc.,)."
+   ],
+   [
+    "Sales Orders",
+    "Convert quotations into sales orders or let customers do it themselves with online quotes and Odoo eSign. Modify sales orders, sell product kits, and ship partial orders."
+   ],
+   [
+    "Manage Invoicing from Sales Orders",
+    "Invoice based on ordered or delivered quantities, or based on time and materials. Manage payment terms by customer or by invoice and easily track invoice aging."
+   ],
+   [
+    "Schedule Activities",
+    "Follow key quotations and business opportunities, and get alerts about relevant activities. Schedule activities directly from business opportunities, and get reminders when the activities need to be performed."
+   ],
+   [
+    "Product Variants",
+    "Customize products with multiple attributes and variants, such as size, color, model,etc.,"
+   ],
+   [
+    "Discounts",
+    "Apply discounts on any quotation line item and choose if the discount should be visible or hidden to the customer."
+   ],
+   [
+    "Product Types",
+    "Manage any type of product including storable products, consumables etc.,"
+   ],
+   [
+    "Third-Party Shipper Integration",
+    "Compute shipping costs automatically, print shipping labels, and track your shipments. Odoo integrates with UPS, DHL, FedEx, USPS, Bpost"
+   ],
+   [
+    "Shipping Cost",
+    "Compute shipping costs based on multiple variables such as weight, volume  "
+   ]
+  ],
+  "image": "images/apps/sales.jpg"
+ },
+ "purchase": {
+  "title": "Purchase",
+  "features": [
+   [
+    "Purchase Orders (POs)",
+    "Create and manage purchase orders for procuring goods and services."
+   ],
+   [
+    "Vendor Management",
+    "Maintain a database of suppliers with detailed information"
+   ],
+   [
+    "Request for Quotation (RFQ)",
+    "Send RFQs to multiple vendors and compare their offers."
+   ],
+   [
+    "Vendor Price Comparison",
+    "Compare vendor prices and terms to select the best offer."
+   ],
+   [
+    "Automated Procurement",
+    "Automatically generate purchase orders based on inventory needs or sales orders."
+   ],
+   [
+    "Purchase Analytics",
+    "Generate detailed reports on purchasing activities, costs, and vendor performance."
+   ],
+   [
+    "Blanket Orders(Agreements)",
+    "Create blanket orders for recurring purchases with predefined terms."
+   ],
+   [
+    "Drop Shipping",
+    "Automate drop shipping directly from the vendor to the customer."
+   ],
+   [
+    "Multi-Currency Support",
+    "Handle purchases in multiple currencies."
+   ],
+   [
+    "Tax Management",
+    "Automatically calculate taxes based on product configurations."
+   ],
+   [
+    "Integration with Inventory",
+    "Update inventory levels automatically upon receipt of goods.              "
+   ],
+   [
+    "Purchase Order Confirmation",
+    "Confirm purchase orders with vendors and track their status."
+   ],
+   [
+    "Purchase Order Amendments",
+    "Easily modify purchase orders after confirmation."
+   ],
+   [
+    "Purchase Order Cancellation",
+    "Cancel purchase orders and track cancellation reasons."
+   ],
+   [
+    "LOT and Serial Number Tracking",
+    "Track received products using batch or serial numbers."
+   ],
+   [
+    "Quality Checks",
+    "Perform quality checks on received goods before accepting them."
+   ],
+   [
+    "Return to Vendor",
+    "Manage returns to vendors for defective or incorrect goods."
+   ],
+   [
+    "User Access Control",
+    "Define user roles and permissions for purchase operations."
+   ],
+   [
+    "Purchase Budgeting",
+    "Set and track budgets for purchasing activities."
+   ],
+   [
+    "Vendor Catalogs",
+    "Access and import vendor catalogs for easy product selection."
+   ],
+   [
+    "Purchase Order Archiving",
+    "Archive completed or canceled purchase orders for future reference."
+   ],
+   [
+    "Purchase Order Templates",
+    "Create and use templates for recurring purchase orders."
+   ],
+   [
+    "Purchase Order Line Descriptions",
+    "Add detailed descriptions to purchase order lines for better clarity."
+   ],
+   [
+    "Purchase Order History",
+    "View the complete history of changes made to a purchase order."
+   ],
+   [
+    "Purchase Order Status Report",
+    "Track the status of purchase orders (draft, confirmed, received, etc.)."
+   ],
+   [
+    "Vendor Lead Time Report",
+    "Measure and analyze vendor lead times for better planning."
+   ],
+   [
+    "Purchase Trend Analysis",
+    "Analyze purchasing trends over time."
+   ],
+   [
+    "Vendor Price Comparison Report",
+    "Compare prices from different vendors for the same product."
+   ],
+   [
+    "Purchase Order Aging Report",
+    "Track overdue purchase orders and pending deliveries."
+   ]
+  ],
+  "image": "images/apps/purchase.jpg"
+ },
+ "inventory": {
+  "title": "Inventory",
+  "features": [
+   [
+    "Multi-Warehouse Management",
+    "Manage multiple warehouses and locations with ease."
+   ],
+   [
+    "Real-Time Inventory Tracking",
+    "Track stock levels in real-time across all locations with serial number."
+   ],
+   [
+    "Inventory Valuation Methods",
+    "Supports FIFO, Average Cost, and Standard Cost methods for inventory valuation."
+   ],
+   [
+    "Stock Transfers",
+    "Transfer stock between warehouses or locations with detailed tracking."
+   ],
+   [
+    "Reordering Rules",
+    "Set automatic reordering rules to maintain optimal stock levels."
+   ],
+   [
+    "LOT and Serial Number Tracking",
+    "Track products using batch or serial numbers for traceability."
+   ],
+   [
+    "Cycle Counting",
+    "Perform regular inventory counts without disrupting operations."
+   ],
+   [
+    "Reporting and Analytics",
+    "Generate detailed reports on inventory levels, movements, and valuations."
+   ],
+   [
+    "Dropshipping",
+    "Automate dropshipping processes directly from purchase orders to customers."
+   ],
+   [
+    "Quality Control",
+    "Implement quality checks at various stages of inventory and manufacturing."
+   ],
+   [
+    "Scrap Management",
+    "Manage and track scrapped products to maintain accurate inventory records."
+   ],
+   [
+    "Packaging Management",
+    "Define and manage product packaging for efficient handling and shipping."
+   ],
+   [
+    "Lot Expiry Tracking",
+    "Track expiration dates for products to ensure compliance and reduce waste."
+   ],
+   [
+    "Manage incoming shipment",
+    "Manage the incoming products into the inventory"
+   ],
+   [
+    "Manage deliveries",
+    "Manage the outgoing / delivery of goods from the inventory    "
+   ]
+  ],
+  "image": "images/apps/inventory.jpg"
+ },
+ "project": {
+  "title": "Projects",
+  "features": [
+   [
+    "Customizable Stages",
+    "Define stages, priorities and tags for tailored workflows."
+   ],
+   [
+    "Property Fields",
+    "Add custom fields to tasks for extra details."
+   ],
+   [
+    "Multi-Project Management",
+    "Work on multiple projects simultaneously and analyze them collectively."
+   ],
+   [
+    "Kanban View",
+    "Visual task board with drag-and-drop functionality and progress tracking."
+   ],
+   [
+    "Gantt View",
+    "Timeline view for task dependencies, deadlines, and resource allocation."
+   ],
+   [
+    "Calendar View",
+    "View and reschedule tasks using a simple drag-and-drop calendar interface."
+   ],
+   [
+    "List View",
+    "Perform batch actions and analyze tasks with advanced filters."
+   ],
+   [
+    "Graph & Pivot Views",
+    "Statistical analysis and visual charts for task performance."
+   ],
+   [
+    "Task Creation Options",
+    "Create tasks manually, via email, web forms, or batch import."
+   ],
+   [
+    "Sub-Tasks",
+    "Break tasks into smaller sub-tasks."
+   ],
+   [
+    "Recurring Tasks",
+    "Automate repeated tasks on a daily, weekly, or monthly basis."
+   ],
+   [
+    "Task Dependencies",
+    "Link tasks with dependencies to maintain structured workflows."
+   ],
+   [
+    "Milestones",
+    "Track project progress points easily."
+   ],
+   [
+    "Convert to Ticket",
+    "Convert tasks into support tickets with a few clicks."
+   ],
+   [
+    "Chatter Integration",
+    "Centralized log for emails, calls, notes, and activity history in tasks."
+   ],
+   [
+    "Email Integration",
+    "Automatically log emails and communicate from within tasks."
+   ],
+   [
+    "Built-in Chat",
+    "Real-time messaging and group chat within the platform."
+   ],
+   [
+    "Customer Satisfaction Surveys",
+    "Collect and analyze client feedback on projects."
+   ],
+   [
+    "Billing Policies",
+    "Multiple invoicing methods: fixed price, milestones, or time & material."
+   ],
+   [
+    "Sales Order Integration",
+    "Create projects from sales orders and vice versa for smooth workflows."
+   ],
+   [
+    "Time Tracking",
+    "Monitor expected vs. actual hours for better forecasting."
+   ],
+   [
+    "Burndown Charts",
+    "Visualize project progress against timelines."
+   ],
+   [
+    "Budget Management",
+    "Compare projected and actual revenues and costs."
+   ],
+   [
+    "Dashboards",
+    "Use pre-built or custom dashboards for reporting and analytics."
+   ]
+  ],
+  "image": "images/apps/project.jpg"
+ },
+ "manufacturing": {
+  "title": "Manufacturing",
+  "features": [
+   [
+    "Bill of Materials (BoM)",
+    "Create and manage multi-level BoMs for complex products."
+   ],
+   [
+    "Work Orders",
+    "Plan and track work orders for manufacturing operations."
+   ],
+   [
+    "Routing Management",
+    "Define and manage production routing for each product."
+   ],
+   [
+    "Production Scheduling",
+    "Schedule manufacturing orders based on demand and resource availability."
+   ],
+   [
+    "Shop Floor Control",
+    "Monitor and control shop floor activities in real-time."
+   ],
+   [
+    "Maintenance Management",
+    "Schedule and track maintenance activities for machinery and equipment."
+   ],
+   [
+    "Quality Checks",
+    "Perform quality checks during production to ensure product standards."
+   ],
+   [
+    "Subcontracting",
+    "Manage subcontracting operations for outsourced production."
+   ],
+   [
+    "Material Planning",
+    "Automatically plan material requirements based on sales orders and forecasts."
+   ],
+   [
+    "Production Analytics",
+    "Generate detailed reports on production efficiency, costs, and performance."
+   ],
+   [
+    "Work Center Management",
+    "Define and manage work centers for efficient production planning."
+   ],
+   [
+    "By-Products and Co-Products",
+    "Track by-products and co-products generated during manufacturing."
+   ],
+   [
+    "Planned vs Actual Analysis",
+    "Compare planned production with actual results for better decision-making."
+   ],
+   [
+    "Integration with Sales and Purchases",
+    "Seamlessly integrate inventory with sales and purchase modules for end-to-end operations."
+   ],
+   [
+    "Automated Procurement",
+    "Automatically generate purchase orders based on inventory needs."
+   ],
+   [
+    "Consignment Inventory",
+    "Manage consignment stock with suppliers or customers."
+   ],
+   [
+    "Landed Costs",
+    "Allocate additional costs (shipping, customs, etc.) to inventory valuation."
+   ],
+   [
+    "Inventory Adjustments",
+    "Easily adjust inventory levels and correct discrepancies."
+   ],
+   [
+    "Traceability",
+    "Track the entire lifecycle of a product from manufacturing to delivery."
+   ],
+   [
+    "User Access Control",
+    "Define user roles and permissions for inventory and manufacturing operations."
+   ],
+   [
+    "Batch Picking",
+    "Manage picking operations by grouping orders into batches."
+   ],
+   [
+    "Reservation of Stock",
+    "Reserve stock for specific sales orders or production orders."
+   ],
+   [
+    "Return Management",
+    "Manage product returns efficiently with detailed tracking."
+   ],
+   [
+    "Inter-Warehouse Transfers",
+    "Automate and Manage transfers between warehouses."
+   ],
+   [
+    "Inventory Aging Report",
+    "Analyze how long inventory items have been in stock."
+   ],
+   [
+    "Inventory Management System Setup",
+    "Set up the inventory management system."
+   ],
+   [
+    "Item Master Creation with Cost & UoM",
+    "Create item masters with cost and unit of measure."
+   ],
+   [
+    "Serial Number Requirements",
+    "Manage serial number requirements for products."
+   ],
+   [
+    "BOM Configuration (Variants)",
+    "Configure BoMs for product variants."
+   ],
+   [
+    "Routing Operations for Work Centers",
+    "Define routing operations for work centers."
+   ],
+   [
+    "Production Planning from Sales Order",
+    "Create production plans directly from sales orders."
+   ],
+   [
+    "Quality Check After Production",
+    "Perform quality checks after production."
+   ],
+   [
+    "Serial/Lot Number Tracking Post Production",
+    "Track serial/lot numbers after production."
+   ],
+   [
+    "Product Variants (Size-Based Management)",
+    "Manage product variants based on size."
+   ],
+   [
+    "Item Grouping & Categorization",
+    "Group and categorize items."
+   ],
+   [
+    "Customer/Supplier/Transporter Master Setup",
+    "Set up customer, supplier, and transporter master data."
+   ],
+   [
+    "Tax, Charges, Discounts Setup",
+    "Set up taxes, charges, and discounts."
+   ],
+   [
+    "Order Sequence Generation (SO, PO, Job Order)",
+    "Generate order sequences for sales orders, purchase orders, and job orders.    "
+   ]
+  ],
+  "image": "images/apps/manufacturing.jpg"
+ },
+ "quality": {
+  "title": "Quality",
+  "features": [
+   [
+    "Quality Control Points",
+    "Set up automatic quality checks during manufacturing, receiving, or delivery."
+   ],
+   [
+    "Quality Checks",
+    "Perform and record pass/fail or measurement-based quality checks."
+   ],
+   [
+    "Quality Alerts",
+    "Create alerts for issues found during quality control processes."
+   ],
+   [
+    "Check Types",
+    "Use different test types like text, measure, instructions, or selection fields."
+   ],
+   [
+    "Integration with MRP/Inventory",
+    "Link quality checks directly with manufacturing and warehouse operations."
+   ],
+   [
+    "Reporting on Alerts",
+    "Access basic reports and lists to monitor open, resolved, and failed quality checks."
+   ],
+   [
+    "Multi-Team Support",
+    "Set up multiple quality teams to manage separate workflows. "
+   ]
+  ],
+  "image": "images/apps/quality.jpg"
+ },
+ "accounting": {
+  "title": "Finance & Accounting",
+  "features": [
+   [
+    "General Ledger",
+    "Manage and track all financial transactions."
+   ],
+   [
+    "Chart of Accounts",
+    "Customize and manage COA as per business structure."
+   ],
+   [
+    "Group-wise Organization of COA",
+    "Categorize accounts by type (e.g., Assets, Liabilities)."
+   ],
+   [
+    "Fixed Asset Grouping",
+    "Specific COA grouping for non-current/fixed assets."
+   ],
+   [
+    "Journal Entries",
+    "Create and manage manual financial entries."
+   ],
+   [
+    "Lock Dates",
+    "Prevent backdated modifications."
+   ],
+   [
+    "Fiscal Year Closing",
+    "Close books and carry forward balances."
+   ],
+   [
+    "GST for Payables/Receivables",
+    "Posting of GST entries."
+   ],
+   [
+    "Tax Reports",
+    "Generate reports for tax filing."
+   ],
+   [
+    "Bank Reconciliation",
+    "Reconcile bank transactions manually or automatically."
+   ],
+   [
+    "Cheque Management",
+    "Handle cheque issuance."
+   ],
+   [
+    "Vendor Bills",
+    "Manage supplier bills and payments."
+   ],
+   [
+    "Customer Invoices",
+    "Create and track customer invoices."
+   ],
+   [
+    "Automatic Invoice Numbering",
+    "Auto-generate unique reference numbers."
+   ],
+   [
+    "Sales Invoice Tagging by Salesman",
+    "Tag invoices by user and type."
+   ],
+   [
+    "Detailed Invoice Narration/Data Capture",
+    "Add custom notes and detailed info on invoices."
+   ],
+   [
+    "Payment Terms",
+    "Define payment terms on invoices and bills."
+   ],
+   [
+    "Payment Reconciliation",
+    "Auto-match invoices with payments."
+   ],
+   [
+    "Deferred Revenue/Expenses",
+    "Recognize income/expense over time."
+   ],
+   [
+    "Foreign Currency Revaluation",
+    "Period-end FX gain/loss adjustments."
+   ],
+   [
+    "Multi-Currency Support",
+    "Manage multiple currencies."
+   ],
+   [
+    "User-defined FX Rates",
+    "Manually set exchange rates."
+   ],
+   [
+    "Daily Exchange Rate Update",
+    "Auto-fetch latest FX rates."
+   ],
+   [
+    "Foreign Exchange Gain/Loss Tracking",
+    "Auto-calculate FX impact on transactions."
+   ],
+   [
+    "Expense Management",
+    "Manage and reimburse employee expenses."
+   ],
+   [
+    "Analytic Accounting",
+    "Use analytic tags to track cost centers/projects."
+   ],
+   [
+    "Cost Centers",
+    "Track costs by departments or functions."
+   ],
+   [
+    "Asset Management",
+    "Track and depreciate assets."
+   ],
+   [
+    "Depreciation Schedules",
+    "Auto-calculate depreciation."
+   ],
+   [
+    "User Access Control",
+    "Role-based access for financial data."
+   ],
+   [
+    "Audit Trails",
+    "Monitor changes for compliance."
+   ],
+   [
+    "Aged Receivables/Payables",
+    "View overdue bills and invoices."
+   ],
+   [
+    "Cash Flow Management",
+    "Track cash inflows and outflows."
+   ],
+   [
+    "Financial Reports",
+    "P&L, Balance Sheet, Cash Flow, etc."
+   ],
+   [
+    "Trial Balance",
+    "Generate trial balances for audit."
+   ],
+   [
+    "Ledger, Subledger, and Bank Reports",
+    "General financial reports"
+   ],
+   [
+    "Detailed & Summary Report Format",
+    "Choose from compact or expanded reports."
+   ],
+   [
+    "Party-wise / Tax-wise Reports",
+    "Downloadable reports by partner or tax."
+   ],
+   [
+    "Modular Reports (Sales, Purchase)",
+    "Filtered reports by business module."
+   ],
+   [
+    "Sales Integration",
+    "Generate invoices from sales orders."
+   ],
+   [
+    "GRN-Based Purchase Processing",
+    "Create bills only after goods are received."
+   ],
+   [
+    "Project Integration",
+    "Track cost/revenue by project."
+   ],
+   [
+    "Expense Integration",
+    "Sync employee expenses with accounting."
+   ],
+   [
+    "Bank Feed Integration",
+    "Auto-fetch and reconcile statements."
+   ],
+   [
+    "Payment Acquirers Integration",
+    "Online payments via Stripe, Razorpay, etc.        "
+   ]
+  ],
+  "image": "images/apps/accounting.jpg"
+ },
+ "email_marketing": {
+  "title": "Email Marketing",
+  "features": [
+   [
+    "Drag-and-Drop Design",
+    "Build detailed emails with Odoo’s drag-and-drop blocks."
+   ],
+   [
+    "Professional-Grade Themes",
+    "Use pre-made email themes and customize them for business needs."
+   ],
+   [
+    "Preview Text",
+    "Add preview text next to the subject."
+   ],
+   [
+    "Personalize Templates",
+    "Save any email design as a reusable template."
+   ],
+   [
+    "Action Buttons",
+    "Insert call-to-action buttons to drive clicks and conversions."
+   ],
+   [
+    "Configure Email Aliases",
+    "Customize “Send From” and “Reply To” addresses for mailings."
+   ],
+   [
+    "Schedule Mailings",
+    "Plan and schedule campaigns in advance."
+   ],
+   [
+    "Masterful Campaign Management",
+    "Manage campaigns efficiently with built-in workflows and tools."
+   ],
+   [
+    "Total Target Audience Control",
+    "Use filters and data for precise audience segmentation and targeting."
+   ],
+   [
+    "Import/Export Contacts",
+    "Easily import or export contact lists for campaigns."
+   ],
+   [
+    "A/B Test",
+    "Test different email versions on subsets of recipients to find the best performer."
+   ],
+   [
+    "Custom Mailing Lists",
+    "Organize subscribers into one or more mailing lists."
+   ],
+   [
+    "Spam Control",
+    "Allow opt-in/opt-out and blacklist options for recipients."
+   ],
+   [
+    "Track Opportunities & Convert Leads",
+    "Convert campaign opportunities directly into leads via CRM."
+   ],
+   [
+    "Multi-Channel Campaigns",
+    "Run campaigns across email, SMS, social media."
+   ],
+   [
+    "Dependable Deliveries",
+    "Ensure reliable and consistent delivery of email campaigns."
+   ],
+   [
+    "Fully Responsive",
+    "Optimize messages for all screen sizes automatically."
+   ],
+   [
+    "Undelivered Emails",
+    "Track delivery status and reasons for undelivered messages."
+   ],
+   [
+    "Archive Campaigns",
+    "Store past campaigns in Odoo’s database for future reference."
+   ],
+   [
+    "Link Tracker",
+    "Track all URLs in emails with detailed data dashboards."
+   ],
+   [
+    "KPIs",
+    "Access real-time performance stats (open, click, bounce, revenue, etc.)."
+   ],
+   [
+    "Measure Revenue",
+    "Analyze conversion rates, expected and generated revenue from campaigns. "
+   ]
+  ],
+  "image": "images/apps/email_marketing.jpg"
+ },
+ "surveys": {
+  "title": "Surveys",
+  "features": [
+   [
+    "Unlimited Surveys and Forms",
+    "Add multiple questions to the survey form"
+   ],
+   [
+    "Database Synchronization",
+    "All information gathered from surveys are automatically assigned to the matching entry in Odoo's database."
+   ],
+   [
+    "No Data Loss",
+    "All survey results are automatically saved."
+   ],
+   [
+    "Merged Database",
+    "Automated database import, export, and/or matching."
+   ],
+   [
+    "Real-Time Analysis",
+    "Utilize the 'See Results' feature to view real-time results, metrics, and charts - based on responses."
+   ],
+   [
+    "Action Helper",
+    "The Action Helper provides the option to load one of the three template surveys to start testing the app right away when no surveys are found."
+   ],
+   [
+    "Kanban View",
+    "Improved design of the Kanban view to provide a better overview, making it easy to jump into any result. "
+   ]
+  ],
+  "image": "images/apps/surveys.jpg"
+ },
+ "social_marketing": {
+  "title": "Social Marketing",
+  "features": [
+   [
+    "Social Stream Feed",
+    "Add and monitor social media (Facebook, Instagram, etc.), interact with followers, and gain insights from a single dashboard."
+   ],
+   [
+    "Lead/Opportunity Creation",
+    "Generate leads or opportunities directly from social media posts or comments."
+   ],
+   [
+    "Track Revenues (and Leads) from Links",
+    "Track the journey of links from posts and measure generated leads and revenue instantly."
+   ],
+   [
+    "Online Visitors",
+    "View a real-time list of website visitors and reach out to them with one click."
+   ],
+   [
+    "Account Owners",
+    "Identify which users linked accounts and created streams within the Social Marketing dashboard.    "
+   ]
+  ],
+  "image": "images/apps/social_marketing.jpg"
+ },
+ "maintenance": {
+  "title": "Maintenance",
+  "features": [
+   [
+    "Calendar",
+    "View all scheduled and predicted maintenance in a dedicated calendar view."
+   ],
+   [
+    "Equipment",
+    "Track each equipment item with key statistics like MTBF and MTTR."
+   ],
+   [
+    "Work Centers",
+    "Automatically calculate and monitor cost per hour, capacity, and time efficiency.              "
+   ]
+  ],
+  "image": "images/apps/maintenance.jpg"
+ },
+ "helpdesk": {
+  "title": "Helpdesk",
+  "features": [
+   [
+    "Multi-Channel Ticket Intake",
+    "Create tickets via email, live chat, or website forms."
+   ],
+   [
+    "Helpdesk Teams & Pipelines",
+    "Manage support teams with customizable ticket stages."
+   ],
+   [
+    "SLA Management",
+    "Set response/resolution deadlines for support tickets."
+   ],
+   [
+    "Reports & Analytics",
+    "Track ticket performance and customer satisfaction."
+   ],
+   [
+    "Actions & Alerts",
+    "Assign, notify, or escalate tickets based on rules.      "
+   ]
+  ],
+  "image": "images/apps/helpdesk.jpg"
+ },
+ "field_service": {
+  "title": "Field Service",
+  "features": [
+   [
+    "Intuitive interface",
+    "Modern task management. Get all the information you need, wherever you need it."
+   ],
+   [
+    "Kanban view",
+    "Get a clear overview of your team's tasks, visually grouped by dates or custom stages."
+   ],
+   [
+    "Map view",
+    "Plan and view your itinerary on the map, making it easier to organize your day."
+   ],
+   [
+    "Gantt view",
+    "Manage your team's tasks with a simple drag and drop: plan dates, change assignees, and set up dependencies. Avoid double booking or unassigned tasks, and schedule tasks in batches."
+   ],
+   [
+    "Calendar view",
+    "Plan your agenda by day, week, or hour using a simple calendar view."
+   ],
+   [
+    "List view",
+    "Perform mass actions: send messages, emails, and reports, or simply archive and delete tasks."
+   ],
+   [
+    "Activity view",
+    "Easily tackle pending activities, plan new ones, and identify any existing roadblocks."
+   ],
+   [
+    "Automated task creation",
+    "Tasks can be generated automatically via an email alias or a web form, as well as from a sales order or a helpdesk ticket."
+   ],
+   [
+    "Email alias",
+    "Emails sent to an alias of your choice will trigger the creation of a new task in your pipeline."
+   ],
+   [
+    "Web form",
+    "Allow your customers to create tasks by filling in a web form. Customize the details to ensure that the correct information is always captured."
+   ],
+   [
+    "Sales order",
+    "Create tasks automatically when a sale of a certain product or service is made."
+   ],
+   [
+    "Helpdesk tickets",
+    "Support agents can create field service tasks from their tickets, allowing for smooth collaboration."
+   ],
+   [
+    "Timesheets",
+    "Use the integrated timer to track your working time directly from the task menu, and view time logs directly in the task chatter."
+   ],
+   [
+    "Customizable worksheets",
+    "Design your worksheet templates, configuring all the fields needed to give your customers detailed reports. Create multiple templates for different intervention types, or other needs."
+   ],
+   [
+    "Recurring tasks",
+    "Automate the creation of recurring tasks, for example, maintenance or meetings."
+   ],
+   [
+    "Sign",
+    "Allow your customers to sign the report directly from the mobile app."
+   ],
+   [
+    "Extra quotations",
+    "Create and send quotations while on the job. Use predefined products, price lists, payment terms, and quotation templates."
+   ],
+   [
+    "Instant invoices",
+    "Create draft invoices directly from the task form. Tracked working time and sold products are captured automatically."
+   ],
+   [
+    "Accurate inventory",
+    "Define a default warehouse per team member and add tracked products by lot or serial numbers to tasks, keeping inventory up to date."
+   ],
+   [
+    "Pivot tables",
+    "Create pivot tables to analyze your team's tasks, export them to .xls format, and include them in spreadsheets."
+   ],
+   [
+    "Graphs",
+    "Build reports using bar, pie, and line charts. Remove or add data in one click."
+   ],
+   [
+    "Tasks analysis",
+    "Create all kinds of reports for your tasks, based on the measures, filters, and time ranges that you want."
+   ],
+   [
+    "Worksheets analysis",
+    "Get statistics based on the worksheet templates used in the customer reports. Track custom measures (e.g. intervention types, equipment used), and gain insight to improve onsite work."
+   ],
+   [
+    "Customer ratings",
+    "Gather feedback and measure customer satisfaction."
+   ],
+   [
+    "Project profitability",
+    "Measure how successful the Field Service project is in generating profits or returns on investment."
+   ]
+  ],
+  "image": "images/apps/field_service.jpg"
+ },
+ "recruitment": {
+  "title": "Human Resources: Recruitment",
+  "features": [
+   [
+    "Job Posting",
+    "Publish job positions on company websites or external boards (Odoo by default comes with Monster Integration)."
+   ],
+   [
+    "Applicant Flow",
+    "Manage candidates journey through pre-defined recruitment stages."
+   ],
+   [
+    "Customizable Stages",
+    "Add or modify stages as per the recruitment process."
+   ],
+   [
+    "Interview Surveys",
+    "Send structured surveys or forms to applicants for evaluation."
+   ],
+   [
+    "Resume Display",
+    "Show the applicant resume directly on the applicant card."
+   ],
+   [
+    "Kanban View",
+    "Track candidates visually across stages in a pipeline view."
+   ],
+   [
+    "Mailing Option",
+    "Send personalized emails with attachments directly from chatter."
+   ]
+  ],
+  "image": ""
+ },
+ "employees": {
+  "title": "Human Resources: Employees",
+  "features": [
+   [
+    "Employee Records",
+    "Create and maintain comprehensive employee profiles, including personal details, job history, skills, and documents."
+   ],
+   [
+    "Department Management",
+    "Organize employees into structured departmental hierarchies."
+   ],
+   [
+    "Equipment Management",
+    "Track and manage company equipment assigned to employees."
+   ],
+   [
+    "Offboarding Process",
+    "Manage employee departures efficiently by archiving records and handling necessary documentation."
+   ]
+  ],
+  "image": "images/apps/employees.jpg"
+ },
+ "attendances": {
+  "title": "Human Resources: Attendance",
+  "features": [
+   [
+    "Time Clock",
+    "Employees check in/out via kiosk or directly in the system."
+   ],
+   [
+    "Approvers",
+    "Assign managers to approve and validate attendance logs."
+   ],
+   [
+    "Extra Hours Management",
+    "Configure overtime calculation, tolerance, and approvals."
+   ],
+   [
+    "Overview Dashboard",
+    "Real-time attendance tracking in Gantt/List views."
+   ],
+   [
+    "Attendance Logs Management",
+    "Manage the check-in/out Logs."
+   ],
+   [
+    "Leave request",
+    "Employees can raise the leave requests and get them approved by the concerned authority."
+   ]
+  ],
+  "image": ""
+ },
+ "payroll": {
+  "title": "Human Resources: Payroll",
+  "features": [
+   [
+    "Payslip Generation",
+    "Create and manage employee payslips accurately."
+   ],
+   [
+    "Accounting Integration",
+    "Post payroll data directly into accounting for financial sync."
+   ],
+   [
+    "Salary Structure Management",
+    "Define salary components, allowances and deductions."
+   ]
+  ],
+  "image": ""
+ },
+ "time_off": {
+  "title": "Human Resources: Time Off",
+  "features": [
+   [
+    "Time Off Management",
+    "Create and manage various types of time off, such as vacation, sick leave, or personal days. This allows for detailed tracking and reporting of different leave categories. Develop accrual plans to automatically allocate time off to employees based on predefined rules, ensuring accurate and timely leave balances. Define public holidays within the system to ensure they are accounted for in time-off calculations and scheduling. Set mandatory leave days that apply to all employees, facilitating uniform time-off policies across the organization. Provides employees with an overview of their time-off balances, pending requests, and allocation details, promoting transparency and self-management."
+   ],
+   [
+    "Managerial Oversight",
+    "Managers can review and approve or reject time-off requests, with visibility into team schedules to prevent conflicts. Allocate additional time off to employees as needed, with options to specify the time-off type and allocation duration."
+   ],
+   [
+    "Integration and Automation",
+    "Automatically record time off in employee timesheets upon request validation, ensuring accurate tracking of work and leave hours. The system accounts for employee time off and public holidays when assigning shifts, ensuring accurate scheduling."
+   ],
+   [
+    "Reporting and Analytics",
+    "Generate comprehensive reports to analyze time-off usage by type, employee, or department, aiding in strategic decision-making."
+   ]
+  ],
+  "image": ""
+ }
+}

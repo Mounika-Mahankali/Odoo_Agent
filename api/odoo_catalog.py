@@ -108,6 +108,26 @@ def app_catalog() -> list[dict[str, object]]:
     ]
 
 
+def app_topics(apps: list[str], limit: int = 30) -> dict[str, list[str]]:
+    """Titles of each app's documentation pages: what the app covers, to ground feature lists."""
+    if not apps:
+        return {}
+    with storage.connect() as connection:
+        rows = connection.execute(
+            """SELECT application AS app, title FROM odoo_doc_pages
+               WHERE application = ANY(%s) AND localization IS NULL
+               ORDER BY application, source_url""",
+            (list(apps),),
+        ).fetchall()
+    topics: dict[str, list[str]] = {}
+    for row in rows:
+        titles = topics.setdefault(row["app"], [])
+        title = " ".join(str(row["title"] or "").split())
+        if title and title not in titles and len(titles) < limit:
+            titles.append(title)
+    return topics
+
+
 def available_localizations() -> list[str]:
     """Countries that have localisation pages in the indexed documentation."""
     with storage.connect() as connection:

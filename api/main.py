@@ -7,7 +7,6 @@ import io
 import json
 import logging
 import os
-import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -21,7 +20,7 @@ from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 from api import (
-    effort_estimate, embeddings, extraction, odoo_catalog, odoo_classify, odoo_search, proposal,
+    effort_estimate, embeddings, extraction, odoo_catalog, odoo_classify, odoo_search, pdf_template, proposal,
     requirements_extraction, storage,
 )
 
@@ -37,6 +36,7 @@ async def lifespan(_app: FastAPI):
     storage.migrate_legacy_sqlite()
     storage.normalize_upload_filenames()
     odoo_catalog.ensure_page_metadata()
+    _seed_library()
     yield
 
 
@@ -330,13 +330,17 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
         )
     # Local projection only: no provider request, and the source wording is unchanged.
     # The comparison item reuses the requirement's internal ID so it stays linked across re-runs.
+    # Items split out of one listing sentence ("invoicing", "payroll") are compared as that sentence with
+    # the list replaced by the element, so the verb and purpose are not lost.
+    statements = requirements_extraction.list_statements(requirements)
     output = [
         {
             "id": item["id"],
             "requirement_id": item["requirement_id"],
             "source_requirement_id": item["requirement_id"],
             "comparison_text": (
-                item["derived_requirement"] if item.get("record_kind") == "pain_point" else item["requirement_text"]
+                item["derived_requirement"] if item.get("record_kind") == "pain_point"
+                else statements.get(item["id"], item["requirement_text"])
             ),
             "source_text": item["requirement_text"],
             "comparison_kind": item["record_kind"],
@@ -660,6 +664,16 @@ def _app_sections() -> dict[str, str]:
         return {}
 
 
+def _app_names() -> dict[str, str]:
+    """The documentation's own app names (crm: CRM, accounting: Accounting and Invoicing)."""
+    try:
+        return {str(row["app"]): str(row["name"]).split(" \u2014 ")[0].strip()
+                for row in odoo_catalog.app_catalog() if row.get("name")}
+    except Exception:  # Names are cosmetic; fall back to the identifiers.
+        logger.warning("Could not read the app catalog names", exc_info=True)
+        return {}
+
+
 def _refresh_client_questions(document_id: str, api_key: str, model: str, force: bool = False) -> dict | None:
     """Merge the estimate's client questions by topic when they changed since the last merge (or when forced)."""
     record = storage.get_document(document_id)
@@ -883,7 +897,14 @@ def save_estimate_settings(document_id: str, settings: EstimateSettings) -> dict
 PROPOSAL_JOB = "proposal"
 PROPOSAL_DIR = storage.DATA_DIR / "proposals"
 TEMPLATE_PATH = storage.DATA_DIR / "templates" / "proposal_template.docx"
-_PLACEHOLDER_TOKEN = re.compile(r"\[ORG_\d+\]")
+# The company's own library and template, kept with the code so a new installation starts with them.
+DEFAULTS_DIR = Path(__file__).resolve().parent / "defaults"
+DEFAULT_LIBRARY = DEFAULTS_DIR / "company_library.json"
+DEFAULT_TEMPLATE = DEFAULTS_DIR / "proposal_template.docx"
+# The company's proposal structure and its feature list (with diagram) per Odoo app; images are read from DEFAULTS_DIR.
+DEFAULT_BLUEPRINT = DEFAULTS_DIR / "proposal_blueprint.json"
+DEFAULT_APP_FEATURES = DEFAULTS_DIR / "app_features.json"
+LEGACY_DEFAULT_TITLE = "Odoo ERP implementation proposal"
 
 
 class ProposalSettings(BaseModel):
@@ -893,17 +914,58 @@ class ProposalSettings(BaseModel):
     day_rate: float | None = Field(default=None, gt=0, le=10_000_000)
     team_size: float = Field(default=3, gt=0, le=100)
     licence_users: int | None = Field(default=None, gt=0, le=1_000_000)
+    edition: Literal["", "community", "enterprise"] = ""
+    hosting: Literal["", "odoo_online", "odoo_sh", "on_premise", "partner_cloud"] = ""
+    prepared_by: str = Field(default="", max_length=500)
+    client_contact: str = Field(default="", max_length=500)
+    # company: the company's standard structure (blueprint) with the RFP's requests placed in it;
+    # rfp: the structure the RFP prescribes.
+    structure: Literal["company", "rfp"] = "company"
+    licence_price: float | None = Field(default=None, gt=0, le=100_000_000)
+    hosting_price: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    # Modules shown in the modules chapter; empty means derived from the approved verdicts.
+    modules: list[str] = Field(default_factory=list, max_length=80)
+
+
+def _load_json(path: Path) -> dict:
+    """A bundled defaults file; a missing or broken file gives {} so the draft still builds."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        logger.exception("Could not read %s", path.name)
+        return {}
+
+
+def _seed_library() -> None:
+    """Fill empty library entries from the bundled company library; entries the team edited are kept."""
+    if not DEFAULT_LIBRARY.is_file():
+        return
+    try:
+        defaults = json.loads(DEFAULT_LIBRARY.read_text(encoding="utf-8"))
+        current = storage.get_library()
+        missing = {key: str(value).strip() for key, value in defaults.items()
+                   if key in proposal.LIBRARY_KEYS and str(value).strip() and not (current.get(key) or "").strip()}
+        if missing:
+            storage.save_library(missing)
+            logger.info("Company library: filled %d empty entries from %s", len(missing), DEFAULT_LIBRARY.name)
+    except Exception:  # A broken defaults file must not stop the API.
+        logger.exception("Could not read the bundled company library")
+
+
+def _template() -> tuple[Path | None, str]:
+    """The uploaded template, else the bundled one."""
+    if TEMPLATE_PATH.is_file():
+        return TEMPLATE_PATH, "uploaded"
+    if DEFAULT_TEMPLATE.is_file():
+        return DEFAULT_TEMPLATE, "built_in"
+    return None, ""
 
 
 def _guess_client_name(requirements: list[dict], replacements: dict[str, str]) -> str:
     """The organisation most often named in the RFP's requirements is usually the client (local only)."""
-    counts: dict[str, int] = {}
-    for item in requirements:
-        for token in _PLACEHOLDER_TOKEN.findall(item.get("requirement_text") or ""):
-            counts[token] = counts.get(token, 0) + 1
-    if not counts:
-        return ""
-    return replacements.get(max(counts, key=counts.get), "")
+    token = proposal.client_token(requirements)
+    return replacements.get(token, "") if token else ""
 
 
 def _proposal_settings(record: dict, requirements: list[dict], replacements: dict[str, str]) -> dict:
@@ -945,22 +1007,50 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
 
         inputs = proposal.outline_inputs(requirements)
         key = proposal.outline_key(inputs)
-        if state.get("outline_key") == key and state.get("outline") and not rewrite:
-            outline = state["outline"]
+        base_outline = state.get("base_outline") or state.get("outline")
+        if state.get("outline_key") == key and base_outline and not rewrite:
+            outline = base_outline
         else:
             storage.update_job(job_id, message="Planning the outline from the RFP's instructions")
             outline = proposal.plan_outline(inputs, api_key=api_key, model=model)
+        base_outline = outline
+        blueprint = _load_json(DEFAULT_BLUEPRINT)
+        if settings.get("structure", "company") == "company" and blueprint.get("sections"):
+            outline = proposal.company_outline(blueprint, outline)
+        # Library sections the structure has no place for (support, data protection) become appendices.
+        outline = proposal.complete_outline(outline, library)
 
         # Rows rejected in the classification review are left out of the proposal entirely.
         excluded = [item for item in items if effort_estimate.is_excluded(item)]
         items = [item for item in items if not effort_estimate.is_excluded(item)]
         summary = _estimate_summary(record, items)
         plan = proposal.phase_plan(summary, float(settings["team_size"])) if summary else []
-        facts = proposal.build_facts(items, requirements, summary, plan, version)
+        names = _app_names()
+        modules = proposal.modules_in_scope(items, summary, _app_sections(), settings.get("modules") or [], names)
+        app_features = _load_json(DEFAULT_APP_FEATURES)
+        facts = proposal.build_facts(items, requirements, summary, plan, version,
+                                     client=proposal.client_token(requirements), edition=settings["edition"],
+                                     hosting=settings["hosting"], in_scope=modules)
         facts_text = proposal.facts_text(facts)
         context_lines = facts["context"] + facts["services_requested"]
 
-        requests = proposal.section_requests(outline, library)
+        # Modules the company's feature library does not cover get a feature list written from the docs.
+        missing = [module for module in modules if not (app_features.get(module["app"]) or {}).get("features")]
+        topics = odoo_catalog.app_topics([module["app"] for module in missing]) if missing else {}
+        for module in missing:
+            module["topics"] = topics.get(module["app"], [])
+            module["requirements"] = [
+                item["comparison_text"] for item in items
+                if effort_estimate.item_fit(item) and module["app"] in ((item.get("classification") or {}).get("apps") or [])
+            ][:12]
+        # Requirements that connect Odoo to other systems: their systems are named for the architecture diagram.
+        integrations = [
+            item["comparison_text"] for item in items
+            if effort_estimate.item_fit(item) == "third_party"
+            or (effort_estimate.item_fit(item) and any(task.get("activity") == "integration"
+                                                       for task in (item.get("estimate") or {}).get("tasks") or []))
+        ]
+        requests = proposal.section_requests(outline, library, missing, integrations)
         previous = state.get("written") or {}
         written, pending = {}, []
         for request in requests:
@@ -983,25 +1073,35 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
         storage.update_job(job_id, progress=len(pending) + 1, message="Building the documents")
         enterprise = any((item.get("classification") or {}).get("edition") == "enterprise"
                          for item in items if effort_estimate.item_fit(item))
+        edition = proposal.EDITIONS.get(settings["edition"])
+        if edition:
+            edition_note = f"Edition: {edition}."
+        elif enterprise:
+            edition_note = "Some cited features need Odoo Enterprise."
+        else:
+            edition_note = "Odoo edition (Community or Enterprise) to be confirmed."
         notes = proposal.review_notes(outline=outline, items=items, requirements=requirements, summary=summary,
-                                      written=written, library=library, settings=settings, licence=licence)
+                                      written=written, library=library, settings=settings, licence=licence,
+                                      modules=modules, app_features=app_features)
         if excluded:
             notes.append(f"{len(excluded)} requirement(s) were rejected in the classification review and are left "
                          "out: " + ", ".join(str(item.get("requirement_id")) for item in excluded))
         if settings.get("client_name_guessed"):
             notes.insert(0, f"Client name \u201c{settings['client_name']}\u201d was guessed from the RFP. Confirm it.")
         draft = proposal.DraftInputs(
-            title=settings["title"] or "Odoo ERP implementation proposal",
+            title=(settings["title"] if settings["title"] not in ("", LEGACY_DEFAULT_TITLE) else "")
+            or str(blueprint.get("title") or LEGACY_DEFAULT_TITLE),
             client_name=settings["client_name"],
             company_name=(library.get("company_name") or "").strip(),
             outline=outline, items=items, summary=summary, plan=plan, written=written, library=library,
             replacements=replacements, settings=settings,
             licence_users=(licence or {}).get("count"),
-            edition_note=("Some cited features need Odoo Enterprise." if enterprise
-                          else "Odoo edition (Community or Enterprise) to be confirmed."),
+            edition_note=edition_note,
             review_notes=notes,
+            modules=modules, app_features=app_features, assets_dir=DEFAULTS_DIR, app_names=names,
+            statements=requirements_extraction.list_statements(requirements),
         )
-        documents = proposal.build_documents(draft, TEMPLATE_PATH)
+        documents = proposal.build_documents(draft, _template()[0])
         folder = PROPOSAL_DIR / document_id
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -1014,7 +1114,8 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
             if old_file.name not in files.values():
                 old_file.unlink()
         storage.set_proposal_state(document_id, {
-            "outline_key": key, "outline": outline, "written": written, "licence": licence, "files": files,
+            "outline_key": key, "outline": outline, "base_outline": base_outline, "written": written,
+            "licence": licence, "files": files, "modules": [module["app"] for module in modules],
             "notes": notes, "generated_at": datetime.now(timezone.utc).isoformat(),
         })
         storage.update_job(
@@ -1064,8 +1165,19 @@ def read_proposal(document_id: str) -> dict[str, object]:
         "notes": state.get("notes") or [],
         "files": state.get("files") or {},
         "generated_at": state.get("generated_at"),
-        "template": TEMPLATE_PATH.is_file(),
+        "template": _template()[1],
+        "modules": state.get("modules") or [],
+        "app_options": _app_options(),
+        # Masked names and contacts with their originals: shown locally to fill the client name and contact.
+        "client_details": proposal.client_details(requirements, replacements),
     }
+
+
+def _app_options() -> list[str]:
+    """Apps the modules chapter can list: the documentation's business apps plus those in the feature library."""
+    sections = _app_sections()
+    apps = {app for app, category in sections.items() if category not in proposal.PLATFORM_CATEGORIES}
+    return sorted(apps | set(_load_json(DEFAULT_APP_FEATURES)))
 
 
 @app.get("/api/rfps/{document_id}/proposal/file")
@@ -1096,7 +1208,7 @@ def save_proposal_settings(document_id: str, settings: ProposalSettings) -> dict
 
 @app.get("/api/proposal-library")
 def read_library() -> dict[str, object]:
-    return {"keys": proposal.LIBRARY_KEYS, "entries": storage.get_library(), "template": TEMPLATE_PATH.is_file()}
+    return {"keys": proposal.LIBRARY_KEYS, "entries": storage.get_library(), "template": _template()[1]}
 
 
 @app.put("/api/proposal-library")
@@ -1112,25 +1224,44 @@ def save_library(entries: dict[str, str]) -> dict[str, int]:
 
 @app.put("/api/proposal-template")
 async def upload_template(file: UploadFile = File(...)) -> dict[str, object]:
-    """A Word document whose styles, headers and footers every draft reuses; its body text is dropped."""
+    """A Word document whose styles, headers and footers every draft reuses (its body text is dropped), or a
+    branded PDF from which such a template is built: page size, margins, header, footer, cover logo, fonts."""
     content = await file.read()
     if len(content) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="The template is limited to 20 MB.")
-    try:
-        from docx import Document
+    summary = None
+    if content[:5] == b"%PDF-":
+        try:
+            content, summary = pdf_template.template_from_pdf(content)
+        except Exception as error:
+            logger.exception("Could not build a template from %s", file.filename)
+            raise HTTPException(status_code=422, detail="Could not build a template from this PDF.") from error
+    else:
+        try:
+            from docx import Document
 
-        Document(io.BytesIO(content))
-    except Exception as error:
-        raise HTTPException(status_code=422, detail="This is not a readable .docx file.") from error
+            Document(io.BytesIO(content))
+        except Exception as error:
+            raise HTTPException(status_code=422, detail="This is not a readable .docx or .pdf file.") from error
     TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     TEMPLATE_PATH.write_bytes(content)
-    return {"template": True}
+    return {"template": "uploaded", "source": "pdf" if summary else "docx", "extracted": summary}
+
+
+@app.get("/api/proposal-template")
+def download_template() -> FileResponse:
+    path, _source = _template()
+    if not path:
+        raise HTTPException(status_code=404, detail="No template in use.")
+    return FileResponse(path, filename="proposal_template.docx",
+                        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
 
 @app.delete("/api/proposal-template")
 def delete_template() -> dict[str, object]:
+    """Remove the uploaded template; the bundled one (if any) is used again."""
     TEMPLATE_PATH.unlink(missing_ok=True)
-    return {"template": False}
+    return {"template": _template()[1]}
 
 
 @app.get("/api/rfps/{document_id}/search-settings")

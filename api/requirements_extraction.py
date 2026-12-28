@@ -63,13 +63,13 @@ COMPARABLE_KINDS = frozenset({"requirement", "pain_point"})
 REVIEW_ONLY_KINDS = ("possible_coverage_gap", "unclassified")
 ALL_KINDS = (*RECORD_KINDS, *REVIEW_ONLY_KINDS)
 
-_PLACEHOLDER = re.compile(r"\[(?:ORG|PERSON)_\d+\]")
+_PLACEHOLDER = re.compile(r"\[(?:ORG|PERSON|EMAIL|PHONE)_\d+\]")
 _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _URL = re.compile(r"\b(?:https?://|www\.)\S+", re.I)
 _WORD = re.compile(r"[A-Za-z][A-Za-z'\u2019]*")
 _TITLE_BEFORE = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt)\.?\s*)$")
 _CONTACT_AFTER = re.compile(
-    r"^\W{0,6}(?:\[EMAIL\]|\[PHONE\]|(?:phone|tel|telephone|mobile|fax|e-?mail)\s*[:#.])", re.I
+    r"^\W{0,6}(?:\[(?:EMAIL|PHONE)(?:_\d+)?\]|(?:phone|tel|telephone|mobile|fax|e-?mail)\s*[:#.])", re.I
 )
 # spaCy's default limit is 1,000,000 characters; NER runs over windows of whole blocks.
 _NER_WINDOW_CHARS = 200_000
@@ -202,11 +202,27 @@ def _trim_entity(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def _mask_contacts(text: str) -> str:
-    """Mask deterministic contact data before NER so it cannot be sent to the cloud model."""
-    text = _EMAIL.sub("[EMAIL]", text)
-    text = re.sub(r"(?i)\b(?:phone|mobile|telephone|tel|fax)\s*[:#-]?\s*\+?[\d().\s-]{7,}\d", "[PHONE]", text)
-    return re.sub(r"(?<!\w)\+\d[\d().\s-]{7,}\d(?!\w)", "[PHONE]", text)
+_LABELLED_PHONE = re.compile(r"(?i)\b((?:phone|mobile|telephone|tel|fax)\s*[:#-]?\s*)(\+?[\d().\s-]{7,}\d)")
+_INTERNATIONAL_PHONE = re.compile(r"(?<!\w)\+\d[\d().\s-]{7,}\d(?!\w)")
+
+
+def _mask_contacts(text: str, contacts: dict[str, str] | None = None) -> str:
+    """Mask deterministic contact data before NER so it cannot be sent to the cloud model.
+
+    Each distinct e-mail address and phone number gets a numbered token ([EMAIL_1], [PHONE_2]); `contacts`
+    collects {normalised value: (token, original)} so the originals can be restored locally."""
+    contacts = {} if contacts is None else contacts
+
+    def token(label: str, original: str) -> str:
+        key = f"{label}:" + (original.casefold() if label == "EMAIL" else re.sub(r"\D", "", original))
+        if key not in contacts:
+            number = sum(1 for existing in contacts if existing.startswith(f"{label}:")) + 1
+            contacts[key] = (f"[{label}_{number}]", original.strip())
+        return contacts[key][0]
+
+    text = _EMAIL.sub(lambda match: token("EMAIL", match.group(0)), text)
+    text = _LABELLED_PHONE.sub(lambda match: match.group(1) + token("PHONE", match.group(2)), text)
+    return _INTERNATIONAL_PHONE.sub(lambda match: token("PHONE", match.group(0)), text)
 
 
 def _email_name_parts(text: str) -> tuple[set[str], set[str]]:
@@ -262,11 +278,12 @@ def redact_sections(
         needle = f" {_comparison_text(surface)} "
         return any(needle in f" {_comparison_text(term)} " for term in keep)
 
+    contacts: dict[str, tuple[str, str]] = {}
     blocks = [
         {
             "source_index": index,
-            "reference": _mask_contacts(str(section.get("reference", "Document"))),
-            "text": _mask_contacts(str(section.get("text", ""))),
+            "reference": _mask_contacts(str(section.get("reference", "Document")), contacts),
+            "text": _mask_contacts(str(section.get("text", "")), contacts),
         }
         for index, section in enumerate(sections)
     ]
@@ -333,7 +350,8 @@ def redact_sections(
     return RedactionResult(
         text=text,
         blocks=blocks,
-        replacements={placeholder: surface for surface, placeholder in surfaces.items()},
+        replacements={**{placeholder: surface for surface, placeholder in surfaces.items()},
+                      **{placeholder: original for placeholder, original in contacts.values()}},
         kept_terms=sorted(kept.values(), key=str.casefold),
     )
 
@@ -363,6 +381,71 @@ def parse_approved_preview(
     if not any(block["text"] for block in approved_blocks):
         raise ValueError("The edited preview contains no text to extract.")
     return approved_blocks
+
+
+_LIST_SEPARATOR = re.compile(r"^(?:[\s,;/&]|\band\b|\bor\b|\betc\b\.?)*$", re.I)
+
+
+def _find(text: str, words: str) -> re.Match | None:
+    """The words in the text, ignoring case and line wrapping."""
+    pattern = r"\s+".join(re.escape(word) for word in words.split())
+    return re.search(rf"(?<!\w){pattern}(?!\w)", text, re.I) if pattern else None
+
+
+def list_statements(items: list[dict], text_key: str = "requirement_text") -> dict[str, str]:
+    """Full statements for items split out of one listing sentence, from the RFP's own words.
+
+    "Automate repetitive tasks such as invoicing, payroll and procurement to reduce manual work." is split into
+    "invoicing", "payroll" and "procurement". Each becomes the sentence with the list replaced by that element:
+    "Automate repetitive tasks such as invoicing to reduce manual work." Siblings are items from the same source
+    block found in the same sentence; the list must hold only siblings and separators, and the words around it
+    must form a real sentence (lists laid out as tables keep their own wording). Returns {item id: statement}.
+    """
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        if item.get(text_key) and item.get("source_context"):
+            key = str(item.get("source_index") if item.get("source_index") is not None else item["source_context"])
+            groups.setdefault(key, []).append(item)
+    statements: dict[str, str] = {}
+    for siblings in groups.values():
+        if len(siblings) < 2:
+            continue
+        # Sentences from every sibling's context: one item's context may cut the sentence off.
+        sentences = []
+        for context in dict.fromkeys(str(item["source_context"]) for item in siblings):
+            # Join wrapped lines (a line continuing in lower case), then split into sentences and headings.
+            joined = re.sub(r"\s*\n\s*(?=[a-z(\[])", " ", context)
+            sentences.extend(part.strip() for part in re.split(r"\n|(?<=[.!?])\s+", joined) if part.strip())
+        texts = [" ".join(str(other[text_key]).split()) for other in siblings]
+        texts = [text for text in texts if len(text.split()) <= 6]
+        for item in siblings:
+            element = " ".join(str(item[text_key]).split())
+            if len(element.split()) > 6:
+                continue
+            best = None
+            for sentence in dict.fromkeys(sentences):
+                if not _find(sentence, element):
+                    continue
+                found = sorted({(m.start(), m.end()) for m in (_find(sentence, text) for text in texts) if m})
+                if len(found) >= 2 and (best is None or (len(found), len(sentence)) > (len(best[1]), len(best[0]))):
+                    best = (sentence, found)
+            if best is None:
+                continue
+            sentence, found = best
+            first, last = found[0][0], max(finish for _begin, finish in found)
+            between = sentence[first:last]
+            for begin, finish in sorted(found, reverse=True):
+                between = between[:begin - first] + " " + between[finish - first:]
+            frame = re.sub(r"[\W\d_]+", " ", _TOKEN_LIKE.sub(" ", sentence[:first] + " " + sentence[last:]))
+            words = [word for word in frame.split() if len(word) > 1]
+            # A real sentence around the list has ordinary lower-case words; a Title Case table row does not.
+            if _LIST_SEPARATOR.match(between) and len(words) >= 3 and sum(w[0].islower() for w in words) >= 2:
+                statement = re.sub(r"\s+", " ", (sentence[:first] + element + sentence[last:]).strip())
+                statements[str(item["id"])] = statement if statement[-1:] in ".!?" else statement + "."
+    return statements
+
+
+_TOKEN_LIKE = re.compile(r"\[[A-Z]+_\d+\]")
 
 
 def _comparison_text(value: str) -> str:
@@ -440,7 +523,7 @@ Rules:
 5. source_requirement_id: an identifier the RFP itself gives the item (for example "FR-12" or "4.2.1"), else null.
    priority: the RFP's own priority wording (for example "Mandatory"), else null. Never infer either.
 6. Do not judge whether any product supports an item.
-7. Tokens such as [ORG_3], [PERSON_2], [EMAIL] and [PHONE] replace redacted details. Copy them unchanged and never
+7. Tokens such as [ORG_3], [PERSON_2], [EMAIL_1] and [PHONE_1] replace redacted details. Copy them unchanged and never
    guess what they stand for.
 8. confidence is how sure you are that the item is correctly delimited and classified, from 0 to 1. Add short
    review_flags when wording is fragmentary, ambiguous or OCR-damaged, or when the kind is uncertain; else [].

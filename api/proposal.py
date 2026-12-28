@@ -1,8 +1,9 @@
 """Draft the proposal document (DOCX) from the reviewed requirements, verdicts and estimates.
 
-The outline follows what the RFP asks the proposal to contain; without such instructions a standard
-outline is used. Each section is filled from one of four sources:
-- tables built from the database (compliance matrix, effort, plan, commercials),
+By default the outline is the company's standard proposal structure (a blueprint), with the RFP's
+requests placed in it; it can instead follow the structure the RFP prescribes (or a standard outline
+when it prescribes none). Each section is filled from one of four sources:
+- tables built from the database (compliance matrix, modules in scope, team, milestones, costs),
 - the company library the team maintains (profile, references, methodology...), inserted verbatim
   and never sent to the LLM,
 - text written by the LLM from a pack of extracted facts (redacted), with figures checked against
@@ -19,7 +20,7 @@ import io
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any, Sequence
@@ -27,7 +28,7 @@ from typing import Any, Sequence
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from api.effort_estimate import ESTIMABLE_FITS, fit_overridden, item_fit
+from api.effort_estimate import ESTIMABLE_FITS, fit_overridden, group_by_topic, item_fit
 from api.llm import groq_client
 from api.odoo_classify import MAX_REQUEST_TOKENS, _estimate_tokens, _throttle, quote_in_passage, resilient_batches
 from api.requirements_extraction import restore_redactions
@@ -42,7 +43,9 @@ CATALOG: dict[str, dict[str, str]] = {
     "solution_overview": {"source": "ai", "title": "Proposed solution",
                           "description": "technical/functional solution: Odoo apps, how they meet the requirements, architecture"},
     "requirement_response": {"source": "table", "title": "Requirement compliance matrix",
-                             "description": "requirement-by-requirement response: standard, configuration, custom"},
+                             "description": "requirement-by-requirement response table (also called bidder response "
+                                            "list, compliance matrix or requirements list to fill in): each requirement "
+                                            "with our answer (standard, configuration, custom) and remarks"},
     "customisations": {"source": "table", "title": "Customisations and integrations",
                        "description": "custom development, partial fits and third-party integrations with their gaps"},
     "implementation_approach": {"source": "library", "title": "Implementation approach",
@@ -68,8 +71,18 @@ CATALOG: dict[str, dict[str, str]] = {
                 "description": "post go-live support, warranty, SLAs, maintenance"},
     "data_protection": {"source": "library", "title": "Data protection and security",
                         "description": "data processing agreement, technical and organisational measures, security"},
+    "challenges_outcomes": {"source": "ai", "title": "Current challenges and expected outcomes",
+                            "description": "the client's current challenges, the outcome Odoo brings for each, and "
+                                           "what the client will achieve"},
+    "module_scope": {"source": "table", "title": "Modules in scope",
+                     "description": "the Odoo modules proposed, each with its feature list and process diagram"},
+    "architecture": {"source": "library", "title": "Technical architecture and deployment",
+                     "description": "technical architecture, hosting and deployment options"},
+    "contact_details": {"source": "library", "title": "Contact details",
+                        "description": "who to contact at our company about this proposal"},
     "rfp_specific": {"source": "ai", "title": "",
-                     "description": "anything else the RFP asks for; written from the facts or left as a placeholder"},
+                     "description": "content the RFP asks for that no other block covers; written from the facts or "
+                                    "left as a placeholder"},
 }
 # Company library entries (global, owned by the team). Library-sourced blocks read these keys.
 LIBRARY_KEYS: dict[str, str] = {
@@ -82,6 +95,12 @@ LIBRARY_KEYS: dict[str, str] = {
     "support": "Support and warranty after go-live: hours, SLAs, channels",
     "data_protection": "Data protection and security measures",
     "payment_terms": "Standard payment milestones and commercial terms",
+    "architecture": "Technical architecture and hosting options (a '### <hosting>' sub-section per option; only the "
+                    "chosen option is kept in the proposal)",
+    "risks": "Standard project risks and their mitigation (project-specific risks are added by AI)",
+    "deliverables": "Standard deliverables of an implementation",
+    "contact_details": "Contact details for questions about the proposal",
+    "terms": "Terms and conditions (scope, integrations, data migration, third-party apps, support)",
 }
 LIBRARY_FOR_BLOCK = {
     "implementation_approach": ["methodology"],
@@ -90,9 +109,15 @@ LIBRARY_FOR_BLOCK = {
     "references": ["references"],
     "support": ["support"],
     "data_protection": ["data_protection"],
+    "architecture": ["architecture"],
+    "contact_details": ["contact_details"],
 }
+# Library text added to blocks that are otherwise AI-written or built from tables.
+LIBRARY_EXTRAS = {"risks": "risks", "assumptions_exclusions": "terms", "commercials": "deliverables"}
 # Blocks always included; added as appendices when the RFP's own structure leaves them out.
 CORE_BLOCKS = ("requirement_response", "assumptions_exclusions", "clarifications")
+# Changing the outline rules invalidates outlines cached from older rules.
+OUTLINE_VERSION = "2"
 DEFAULT_OUTLINE = [
     ("executive_summary",), ("business_understanding",), ("solution_overview",), ("requirement_response",),
     ("customisations",), ("implementation_approach",), ("project_plan",), ("team_governance",), ("risks",),
@@ -147,6 +172,7 @@ class _Outline(BaseModel):
     model_config = ConfigDict(extra="ignore", coerce_numbers_to_str=True)
     sections: list[Any] = Field(default_factory=list)
     rules: Any = None
+    rule_ids: list[Any] = Field(default_factory=list)
 
 
 def default_outline() -> dict:
@@ -172,12 +198,18 @@ Rules:
    and set keep_numbering true.
 2. Map each chapter to one or more blocks. If no block fits, use rfp_specific and write in brief what the chapter
    must contain, including any page or length limit.
-3. Every request id must appear in request_ids of some section.
-4. Rules: language and currency required, separate_pricing true if prices must be sent as a separate document,
-   page_limits as "chapter: limit", deadline as written, other formatting rules.
+3. Use each block at most once, in the chapter where it fits best (rfp_specific may repeat). A requirements table
+   or response list the client wants filled in is requirement_response, never rfp_specific.
+4. Submission instructions and packaging requests (deadlines, contacts, format, language, "combine everything into
+   one offer document", signed copies, file names) are rules, not chapters: put their ids in rule_ids and the rule
+   in rules. Make a chapter only for content the proposal must contain.
+5. Every request id must appear in request_ids of some section or in rule_ids.
+6. Rules: language and currency required, separate_pricing true if prices must be sent as a separate document,
+   page_limits as "chapter: limit", deadline as written, other formatting and packaging rules.
 
 Return one JSON object only:
 {{"sections":[{{"number":string,"title":string,"blocks":[string],"request_ids":[string],"brief":string}}],
+"rule_ids":[string],
 "rules":{{"language":string,"currency":string,"separate_pricing":boolean,"keep_numbering":boolean,
 "page_limits":[string],"deadline":string,"other":[string]}}}}"""
 
@@ -194,25 +226,55 @@ def outline_inputs(requirements: Sequence[dict]) -> list[dict]:
 
 
 def outline_key(inputs: Sequence[dict]) -> str:
-    raw = json.dumps([sorted(CATALOG), [(i["id"], i["text"]) for i in inputs]])
+    raw = json.dumps([OUTLINE_VERSION, sorted(CATALOG), [(i["id"], i["text"]) for i in inputs]])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+_TOKEN = re.compile(r"\[[A-Z]+_\d+\]")
+
+
+def has_words(text: str) -> bool:
+    """False for text that is only masked names ("[ORG_27]") or punctuation: nothing to write a chapter about."""
+    return len(re.findall(r"[^\W\d_]{3,}", _TOKEN.sub(" ", text or ""))) > 0
+
+
+PRICING_NOTE = "The RFP's structure has no pricing chapter; the commercial proposal is a separate document."
+
+
 def validate_outline(raw: _Outline, inputs: Sequence[dict]) -> dict:
-    """Keep known blocks, cover every request, and add the core blocks the RFP structure left out."""
+    """Keep known blocks once each, drop rule-only chapters, cover every request, add missing core blocks."""
     notes: list[str] = []
-    sections = []
+    kinds = {item["id"]: item["kind"] for item in inputs}
+    texts = {item["id"]: item["text"] for item in inputs}
+    rule_ids = [str(entry) for entry in raw.rule_ids if str(entry) in kinds]
+    sections, placed = [], {}
     for entry in raw.sections:
         try:
             section = _OutlineSection.model_validate(entry)
         except ValidationError:
             continue
-        blocks = [block for block in dict.fromkeys(section.blocks) if block in CATALOG]
-        if not blocks:
+        number, title = section.number.strip(), section.title.strip() or "Untitled"
+        request_ids = list(dict.fromkeys(section.request_ids))
+        blocks = [block for block in dict.fromkeys(section.blocks) if block in CATALOG] or ["rfp_specific"]
+        # A chapter made only of submission instructions is a rule, not content to write.
+        if blocks == ["rfp_specific"] and request_ids and all(
+                kinds.get(request_id) == "submission_instruction" or request_id in rule_ids
+                for request_id in request_ids):
+            rule_ids.extend(request_ids)
+            continue
+        # Each block is rendered once; a later chapter that repeats it points back to the first.
+        refs = []
+        for block in list(blocks):
+            if block != "rfp_specific" and block in placed:
+                blocks.remove(block)
+                refs.append({"block": block, "see": placed[block]})
+        if not blocks and not refs:
             blocks = ["rfp_specific"]
-        sections.append({"number": section.number.strip(), "title": section.title.strip() or "Untitled",
-                         "blocks": blocks, "request_ids": list(dict.fromkeys(section.request_ids)),
-                         "brief": section.brief.strip()})
+        heading = f"{number}. {title}" if number else title
+        for block in blocks:
+            placed.setdefault(block, heading)
+        sections.append({"number": number, "title": title, "blocks": blocks, "refs": refs,
+                         "request_ids": request_ids, "brief": section.brief.strip()})
     try:
         rules = _Rules.model_validate(raw.rules or {}).model_dump()
     except ValidationError:
@@ -224,20 +286,114 @@ def validate_outline(raw: _Outline, inputs: Sequence[dict]) -> dict:
         return outline
 
     covered = {request_id for section in sections for request_id in section["request_ids"]}
+    for request_id in dict.fromkeys(rule_ids):
+        if kinds.get(request_id) == "response_content_request" and request_id not in covered:
+            notes.append(f"{request_id} is treated as a submission rule, not a chapter: \u201c{texts[request_id]}\u201d")
+    covered |= set(rule_ids)
+    for item in inputs:
+        if item["kind"] == "response_content_request" and item["id"] not in covered and not has_words(item["text"]):
+            notes.append(f"{item['id']} has no content of its own (\u201c{item['text']}\u201d); it is left out.")
+            covered.add(item["id"])
     for item in inputs:
         if item["kind"] == "response_content_request" and item["id"] not in covered:
-            sections.append({"number": "", "title": item["text"][:80], "blocks": ["rfp_specific"],
+            sections.append({"number": "", "title": item["text"][:80], "blocks": ["rfp_specific"], "refs": [],
                              "request_ids": [item["id"]], "brief": item["text"]})
             notes.append(f"{item['id']} was not placed in the RFP's structure; it was added as its own section.")
     used = {block for section in sections for block in section["blocks"]}
     for block in CORE_BLOCKS:
         if block not in used:
             sections.append({"number": "", "title": f"Appendix: {CATALOG[block]['title']}", "blocks": [block],
-                             "request_ids": [], "brief": ""})
+                             "refs": [], "request_ids": [], "brief": ""})
     if "commercials" not in used and not rules["separate_pricing"]:
-        notes.append("The RFP's structure has no pricing chapter; the commercial proposal is a separate document.")
+        notes.append(PRICING_NOTE)
         rules["separate_pricing"] = True
-    return {"sections": sections, "rules": rules, "source": "rfp", "notes": notes}
+    return {"sections": sections, "rules": rules, "source": "rfp", "notes": notes,
+            "rule_ids": list(dict.fromkeys(rule_ids))}
+
+
+def complete_outline(outline: dict, library: dict[str, str]) -> dict:
+    """Add library sections the outline left out (support, data protection...) as appendices when filled in."""
+    used = {block for section in outline["sections"] for block in section["blocks"]}
+    used |= {ref["block"] for section in outline["sections"] for ref in section.get("refs") or []}
+    extra = [
+        {"number": "", "title": f"Appendix: {CATALOG[block]['title']}", "blocks": [block], "refs": [],
+         "request_ids": [], "brief": ""}
+        for block, keys in LIBRARY_FOR_BLOCK.items()
+        if block not in used and any((library.get(key) or "").strip() for key in keys)
+    ]
+    return {**outline, "sections": [*outline["sections"], *extra]} if extra else outline
+
+
+# Blocks the company structure answers inside another block's chapter (an RFP asking for "our understanding"
+# is answered by the executive summary, "solution" by the modules in scope, "plan"/"effort" by the pricing chapter).
+BLOCK_HOME = {"business_understanding": "executive_summary", "solution_overview": "module_scope",
+              "project_plan": "commercials", "effort_estimate": "commercials"}
+
+
+def company_outline(blueprint: dict, rfp: dict) -> dict:
+    """The company's standard proposal structure, with the RFP's requests placed in it.
+
+    Each RFP chapter is answered by the company chapter that holds its block. Chapters with no such block
+    (forms, declarations, RFP-specific topics) are added after the company chapters; annexes come last.
+    The RFP's rules (language, currency, deadline, separate pricing) are kept."""
+    sections, annexes = [], []
+    for entry in blueprint.get("sections") or []:
+        blocks = [block for block in dict.fromkeys(entry.get("blocks") or []) if block in CATALOG]
+        if not blocks:
+            continue
+        section = {"number": "", "title": str(entry.get("title") or CATALOG[blocks[0]]["title"]).strip(),
+                   "blocks": blocks, "refs": [], "request_ids": [], "brief": "",
+                   "image": str(entry.get("image") or "")}
+        (annexes if entry.get("annex") else sections).append(section)
+    if not sections and not annexes:
+        return rfp
+    home: dict[str, dict] = {}
+    for section in sections + annexes:
+        for block in section["blocks"]:
+            home.setdefault(block, section)
+    briefs: dict[int, list[str]] = {}
+    extra: list[dict] = []
+    notes = [note for note in rfp.get("notes") or [] if note != PRICING_NOTE]
+    for chapter in rfp.get("sections") or []:
+        blocks = [*chapter["blocks"], *(ref["block"] for ref in chapter.get("refs") or [])]
+        label = (f"{chapter['number']}. " if chapter.get("number") else "") + chapter["title"]
+        for block in blocks:
+            target = home.get(block) or home.get(BLOCK_HOME.get(block, ""))
+            if block == "rfp_specific" or (target is None and block not in CATALOG):
+                if block == "rfp_specific" and not has_words(f"{chapter['title']} {chapter['brief']}"):
+                    notes.append(f"RFP chapter \u201c{chapter['title']}\u201d has no content of its own; it is "
+                                 "left out.")
+                elif block == "rfp_specific":
+                    extra.append({"number": "", "title": chapter["title"], "blocks": ["rfp_specific"], "refs": [],
+                                  "request_ids": list(chapter["request_ids"]), "brief": chapter["brief"],
+                                  "image": ""})
+                continue
+            if target is None:
+                target = {"number": "", "title": CATALOG[block]["title"], "blocks": [block], "refs": [],
+                          "request_ids": [], "brief": "", "image": ""}
+                home[block] = target
+                extra.append(target)
+            target["request_ids"] = list(dict.fromkeys([*target["request_ids"], *chapter["request_ids"]]))
+            if chapter.get("brief") and any(CATALOG[b]["source"] == "ai" for b in target["blocks"]):
+                briefs.setdefault(id(target), []).append(f"The RFP asks ({label}): {chapter['brief']}")
+    main = sections + extra
+    for section in main + annexes:
+        section["brief"] = " ".join(dict.fromkeys(briefs.get(id(section), [])))
+    for position, section in enumerate(main, start=1):
+        section["number"] = str(position)
+    for position, section in enumerate(annexes):
+        section["title"] = f"Annexure {chr(ord('A') + position)}: {section['title']}"
+    used = {block for section in main + annexes for block in section["blocks"]}
+    for block in CORE_BLOCKS:
+        if block not in used:
+            annexes.append({"number": "", "title": f"Annexure {chr(ord('A') + len(annexes))}: "
+                            f"{CATALOG[block]['title']}", "blocks": [block], "refs": [], "request_ids": [],
+                            "brief": "", "image": ""})
+    rules = dict(rfp.get("rules") or _Rules().model_dump())
+    if PRICING_NOTE in (rfp.get("notes") or []) and "commercials" in used:
+        rules["separate_pricing"] = False   # Only the RFP's chapter list lacked pricing; ours has it.
+    return {"sections": main + annexes, "rules": rules, "source": "company", "notes": notes,
+            "rule_ids": list(rfp.get("rule_ids") or [])}
 
 
 def plan_outline(inputs: Sequence[dict], *, api_key: str, model: str, client: OpenAI | None = None,
@@ -336,8 +492,242 @@ def phase_plan(summary: dict, team_size: float) -> list[dict]:
     return plan
 
 
+def plan_weeks(plan: Sequence[dict]) -> int:
+    return max((row["start_week"] + row["weeks"] - 1 for row in plan), default=0)
+
+
+# Documentation categories of platform features (users, companies, contacts, Studio...): set up as part of the
+# business modules, not proposed as modules of their own.
+PLATFORM_CATEGORIES = ("essentials", "general", "studio")
+# Business-flow order of documentation categories for the modules chapter and the implementation waves.
+CATEGORY_ORDER = ("sales", "websites", "inventory_and_mrp", "services", "finance", "marketing", "hr", "productivity")
+CATEGORY_LABELS = {"sales": "Sales & CRM", "websites": "Website & eCommerce", "inventory_and_mrp": "Supply chain",
+                   "services": "Projects & services", "finance": "Finance", "marketing": "Marketing",
+                   "hr": "Human resources", "productivity": "Productivity"}
+
+
+def modules_in_scope(items: Sequence[dict], summary: dict | None, categories: dict[str, str],
+                     chosen: Sequence[str] = (), names: dict[str, str] | None = None) -> list[dict]:
+    """Odoo apps proposed to the client, in business-flow order: [{"app", "label", "category", "hours", "count"}].
+
+    From approved verdicts only. Apps the estimate marks as covered by another app's setup and platform
+    features are left out. A list chosen in the proposal settings replaces the derived one."""
+    counts: dict[str, int] = {}
+    for item in items:
+        if item_fit(item) in ESTIMABLE_FITS:
+            for app in (item.get("classification") or {}).get("apps") or []:
+                counts[app] = counts.get(app, 0) + 1
+    hours = dict((summary or {}).get("by_app") or {})
+    covered = {row["app"] for row in (summary or {}).get("app_setup") or [] if row.get("covered_by")}
+    if chosen:
+        apps = [app for app in dict.fromkeys(chosen) if app]
+    else:
+        apps = [app for app in counts
+                if app not in covered and categories.get(app) not in PLATFORM_CATEGORIES]
+
+    def order(app: str) -> tuple:
+        category = categories.get(app) or ""
+        rank = CATEGORY_ORDER.index(category) if category in CATEGORY_ORDER else len(CATEGORY_ORDER)
+        return rank, category, -hours.get(app, 0), app
+
+    if not chosen:
+        apps.sort(key=order)
+    return [{"app": app, "label": app_label(app, names), "category": categories.get(app) or "",
+             "hours": float(hours.get(app, 0)), "count": counts.get(app, 0)} for app in apps]
+
+
+# Who does each kind of work, for the team configuration table.
+ROLE_FOR_WORK = {
+    "analysis_design": "Functional consultant", "configuration": "Functional consultant",
+    "other": "Functional consultant", "training": "Functional consultant",
+    "go_live_support": "Functional consultant",
+    "custom_development": "Developer (Odoo/Python)", "integration": "Developer (Odoo/Python)",
+    "report": "Developer (Odoo/Python)", "data_migration": "Developer (Odoo/Python)",
+    "testing": "QA / tester", "user_acceptance_testing": "Functional consultant",  # consultants run UAT with the client
+    "project_management": "Project manager",
+}
+ROLE_ORDER = ("Project manager", "Functional consultant", "Developer (Odoo/Python)", "QA / tester")
+# The plan phases each role works in; the project manager is engaged for the whole plan.
+ROLE_PHASES = {
+    "Functional consultant": ("analysis", "build", "testing", "training", "go_live"),
+    "Developer (Odoo/Python)": ("build", "migration"),
+    "QA / tester": ("testing",),
+}
+
+
+def team_configuration(summary: dict, plan: Sequence[dict]) -> list[dict]:
+    """Roles with their effort in person-weeks, the weeks they are engaged (the span of the plan phases they
+    work in) and how many people that effort takes within that span."""
+    weeks = plan_weeks(plan)
+    per_day = float(summary.get("hours_per_day") or 8)
+    work = dict(summary.get("by_activity") or {})
+    for row in summary.get("allowances") or []:
+        work[row["name"]] = work.get(row["name"], 0) + row["hours"]
+    roles: dict[str, float] = {}
+    for name, hours in work.items():
+        role = ROLE_FOR_WORK.get(name, "Functional consultant")
+        roles[role] = roles.get(role, 0) + float(hours)
+    rows = []
+    for role in sorted(roles, key=lambda r: ROLE_ORDER.index(r) if r in ROLE_ORDER else len(ROLE_ORDER)):
+        person_weeks = roles[role] / per_day / 5
+        if person_weeks <= 0:
+            continue
+        phases = [row for row in plan if row["phase"] in ROLE_PHASES.get(role, ())]
+        if phases:
+            start = min(row["start_week"] for row in phases)
+            end = max(row["start_week"] + row["weeks"] - 1 for row in phases)
+        else:
+            start, end = (1, weeks) if weeks else (1, max(1, math.ceil(person_weeks)))
+        span = end - start + 1
+        rows.append({"role": role, "person_weeks": max(1, math.ceil(person_weeks)),
+                     "people": max(1, math.ceil(person_weeks / span - 0.05)),
+                     "start_week": start, "end_week": end, "weeks": span})
+    return rows
+
+
+def timeline_range(plan: Sequence[dict], summary: dict | None) -> tuple[int, int]:
+    """The plan's duration scaled by the estimate's 80% range."""
+    weeks = plan_weeks(plan)
+    total = float((summary or {}).get("total_hours") or 0)
+    low, high = (summary or {}).get("range_80") or [total, total]
+    if not weeks or not total:
+        return weeks, weeks
+    return max(1, round(weeks * low / total)), max(weeks, math.ceil(weeks * high / total))
+
+
+PHASE_SCOPE = {
+    "analysis": "Workshops and process mapping for each module{apps}; gap analysis; documented and signed-off "
+                "functional and technical requirements",
+    "migration": "Data mapping and cleansing; migration of master data, then open transactions and opening balances",
+    "testing": "Testing of each module; end-to-end integrated testing; user acceptance testing with the client's "
+               "teams; feedback and refinements",
+    "training": "Administrator and key-user training per department; user manuals and process documentation",
+    "go_live": "Final data migration and cutover; go-live; hypercare support and handover to the client's team",
+}
+
+
+def milestone_plan(plan: Sequence[dict], modules: Sequence[dict], custom_apps: Sequence[str] = ()) -> list[dict]:
+    """Milestones from the phase plan, with the build split into module waves by business area.
+
+    Waves follow the modules chapter order; each wave gets build weeks in proportion to its modules' effort.
+    When the build is shorter than the number of areas, neighbouring areas share a wave."""
+    rows = []
+    apps_text = f" ({', '.join(m['label'] for m in modules)})" if modules else ""
+    custom = set(custom_apps)
+    for row in plan:
+        if row["phase"] == "management":
+            continue
+        end = row["start_week"] + row["weeks"] - 1
+        if row["phase"] == "build" and modules:
+            groups: list[list[dict]] = []
+            for module in modules:
+                if groups and groups[-1][0]["category"] == module["category"]:
+                    groups[-1].append(module)
+                else:
+                    groups.append([module])
+            while len(groups) > row["weeks"]:
+                # Merge the two smallest neighbouring areas.
+                sizes = [sum(m["hours"] for m in a + b) for a, b in zip(groups, groups[1:])]
+                at = sizes.index(min(sizes))
+                groups[at:at + 2] = [groups[at] + groups[at + 1]]
+            total = sum(m["hours"] for group in groups for m in group) or len(groups)
+            weights = [(sum(m["hours"] for m in group) or total / len(groups)) / total for group in groups]
+            lengths = [1] * len(groups)
+            for _ in range(row["weeks"] - len(groups)):
+                gaps = [weights[i] * row["weeks"] - lengths[i] for i in range(len(groups))]
+                lengths[gaps.index(max(gaps))] += 1
+            week = row["start_week"]
+            for number, (group, length) in enumerate(zip(groups, lengths), start=1):
+                labels = ", ".join(m["label"] for m in group)
+                scope = f"Configuration of {labels}; user roles and access rights"
+                if custom & {m["app"] for m in group}:
+                    scope += "; custom developments and integrations for these modules"
+                title = "Module-wise implementation" + (f" \u2013 phase {number}" if len(groups) > 1 else "")
+                rows.append({"milestone": title, "scope": scope, "start_week": week, "end_week": week + length - 1})
+                week += length
+            continue
+        scope = PHASE_SCOPE.get(row["phase"], row["label"]).format(apps=apps_text)
+        if row["phase"] == "build":
+            scope = "Configuration of the modules in scope; custom developments and integrations"
+        rows.append({"milestone": row["label"], "scope": scope, "start_week": row["start_week"], "end_week": end})
+    rows.sort(key=lambda r: (r["start_week"], r["end_week"]))
+    return rows
+
+
+def weeks_text(start: int, end: int) -> str:
+    return f"Week {start}" if start == end else f"Weeks {start}\u2013{end}"
+
+
+EDITIONS = {"community": "Odoo Community", "enterprise": "Odoo Enterprise"}
+HOSTING = {"odoo_online": "Odoo Online (SaaS)", "odoo_sh": "Odoo.sh", "on_premise": "On-premise (client servers)",
+           "partner_cloud": "Cloud hosting managed by us"}
+TO_CONFIRM = "to be confirmed"
+_ORG_TOKEN = re.compile(r"\[ORG_\d+\]")
+# How each fact is introduced to the model: plain words, so internal field names never reach the text.
+FACT_LABELS = {
+    "odoo_version": "Odoo version",
+    "client": "Client (the organisation that issued the RFP)",
+    "edition": "Odoo edition",
+    "hosting": "Hosting",
+    "context": "Client background and objectives (from the RFP)",
+    "pain_points": "Problems the client wants solved",
+    "services_requested": "Services the client asks for",
+    "requirements_total": "Number of requirements answered",
+    "requirements_by_fit": "Requirements by type of answer (answer: number of requirements)",
+    "requirements_by_module": "Requirements by RFP area (area: number of requirements)",
+    "odoo_apps": "Odoo apps proposed (app: number of requirements it serves)",
+    "customisations": "Custom development, partial fits and integrations",
+    "assumptions_raw": "Assumptions noted against single requirements (unmerged; may overlap)",
+    "not_in_scope_items": "Requirements answered as services rather than software",
+    "effort_person_days": "Estimated effort in person-days",
+    "effort_range_person_days": "Likely effort range in person-days",
+    "clarification_questions": "Number of questions for the client",
+    "timeline_weeks": "Indicative duration in weeks (our plan, not the RFP's)",
+    "timeline_range_weeks": "Likely duration range in weeks (our plan)",
+    "phases": "Indicative phases",
+}
+
+
+def app_label(app: str, names: dict[str, str] | None = None) -> str:
+    """Documentation identifiers (sales, field_service) as readers know them (Sales, Field Service).
+
+    `names` holds the documentation's own app names (crm: CRM) when available."""
+    if names and names.get(app):
+        return names[app]
+    return " ".join(word.capitalize() for word in re.split(r"[_\s]+", str(app)) if word)
+
+
+def client_token(requirements: Sequence[dict]) -> str:
+    """The redacted organisation named most often in the RFP's requirements is usually the client."""
+    counts: dict[str, int] = {}
+    for item in requirements:
+        for token in _ORG_TOKEN.findall(item.get("requirement_text") or ""):
+            counts[token] = counts.get(token, 0) + 1
+    return max(counts, key=counts.get) if counts else ""
+
+
+CONTACT_KINDS = {"ORG": "Organisation", "PERSON": "Person", "EMAIL": "E-mail", "PHONE": "Phone"}
+
+
+def client_details(requirements: Sequence[dict], replacements: dict[str, str]) -> list[dict]:
+    """Names and contacts masked in this RFP, most mentioned first (for local display only)."""
+    mentions: dict[str, int] = {}
+    for item in requirements:
+        for token in re.findall(r"\[[A-Z]+_\d+\]", item.get("requirement_text") or ""):
+            mentions[token] = mentions.get(token, 0) + 1
+    rows = []
+    for token, value in replacements.items():
+        kind = token.strip("[]").rsplit("_", 1)[0]
+        if kind in CONTACT_KINDS:
+            rows.append({"kind": CONTACT_KINDS[kind], "value": value, "token": token,
+                         "mentions": mentions.get(token, 0)})
+    order = list(CONTACT_KINDS.values())
+    return sorted(rows, key=lambda row: (order.index(row["kind"]), -row["mentions"], row["value"].casefold()))
+
+
 def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: dict | None,
-                plan: Sequence[dict], version: str = "") -> dict:
+                plan: Sequence[dict], version: str = "", *, client: str = "", edition: str = "",
+                hosting: str = "", in_scope: Sequence[dict] | None = None) -> dict:
     """The redacted facts the LLM may use. Everything here is already reviewed or derived from reviewed data."""
     by_kind: dict[str, list[str]] = {}
     for record in requirements:
@@ -349,26 +739,34 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
     customisations, assumptions = [], []
     for item in items:
         fit = item_fit(item) or "needs_review"
-        fits[fit] = fits.get(fit, 0) + 1
+        label = CLIENT_FIT_LABELS.get(fit, fit)
+        fits[label] = fits.get(label, 0) + 1
         modules[item.get("module") or "General"] = modules.get(item.get("module") or "General", 0) + 1
         classification = item.get("classification") or {}
-        for app in classification.get("apps") or []:
-            apps[app] = apps.get(app, 0) + 1
+        if item_fit(item):
+            for app in classification.get("apps") or []:
+                apps[app] = apps.get(app, 0) + 1
         if fit in ("custom", "partial", "third_party"):
             gaps = "; ".join(classification.get("gaps") or [])
-            customisations.append(f"{item.get('requirement_id')} ({fit}): {item['comparison_text']}"
-                                  + (f" | gap: {gaps}" if gaps else ""))
-        assumptions.extend(classification.get("assumptions") or [])
-        assumptions.extend((item.get("estimate") or {}).get("assumptions") or [])
+            customisations.append(f"{item['comparison_text']} ({label})" + (f"; what is built: {gaps}" if gaps else ""))
+        if item_fit(item):
+            assumptions.extend(classification.get("assumptions") or [])
+            assumptions.extend((item.get("estimate") or {}).get("assumptions") or [])
+    labels = {module["app"]: module["label"] for module in in_scope or []}
     facts = {
         "odoo_version": version,
+        "client": client or "the client",
+        "edition": EDITIONS.get(edition, TO_CONFIRM),
+        "hosting": HOSTING.get(hosting, TO_CONFIRM),
         "context": _trim_lines(by_kind.get("project_context", []), FACT_CHARS["context"]),
         "pain_points": _trim_lines(by_kind.get("pain_point", []), FACT_CHARS["pain_points"]),
         "services_requested": _trim_lines(by_kind.get("service_requirement", []), FACT_CHARS["services"]),
         "requirements_total": len(items),
         "requirements_by_fit": fits,
         "requirements_by_module": dict(sorted(modules.items(), key=lambda kv: -kv[1])),
-        "odoo_apps": dict(sorted(apps.items(), key=lambda kv: -kv[1])),
+        "odoo_apps": dict(sorted(((labels.get(app) or app_label(app), count) for app, count in apps.items()
+                                  if in_scope is None or app in labels),
+                                 key=lambda kv: -kv[1])),
         "customisations": _trim_lines(customisations, FACT_CHARS["customisations"]),
         "assumptions_raw": _trim_lines(_dedupe(assumptions), FACT_CHARS["assumptions"]),
         "not_in_scope_items": [item["comparison_text"] for item in items if item_fit(item) == "not_software"][:15],
@@ -380,7 +778,10 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
         facts["effort_range_person_days"] = [round(low / per_day, 1), round(high / per_day, 1)]
         facts["clarification_questions"] = len(summary.get("merged_questions") or summary.get("client_questions") or [])
     if plan:
-        facts["timeline_weeks"] = max(row["start_week"] + row["weeks"] - 1 for row in plan)
+        facts["timeline_weeks"] = plan_weeks(plan)
+        low, high = timeline_range(plan, summary)
+        if (low, high) != (facts["timeline_weeks"],) * 2:
+            facts["timeline_range_weeks"] = f"{low}-{high}"
         facts["phases"] = [f"{row['label']}: weeks {row['start_week']}-{row['start_week'] + row['weeks'] - 1}"
                            for row in plan]
     return facts
@@ -388,7 +789,8 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
 
 def facts_text(facts: dict) -> str:
     lines = []
-    for key, value in facts.items():
+    for name, value in facts.items():
+        key = FACT_LABELS.get(name, name.replace("_", " "))
         if isinstance(value, list):
             lines.append(f"{key}:" + ("".join(f"\n- {entry}" for entry in value) if value else " none"))
         elif isinstance(value, dict):
@@ -401,7 +803,13 @@ def facts_text(facts: dict) -> str:
 # ---------------------------------------------------------------- AI-written sections
 
 _SECTION_MARK = re.compile(r"^=== *SECTION +(\d+) *===\s*$", re.MULTILINE)
-_USERS_MARK = re.compile(r"^=== *USERS *===\s*$", re.MULTILINE)
+_USERS_MARK = re.compile(r"^=== *USERS *===[ \t]*(.*)$", re.MULTILINE)
+# Marker lines the model wrote in a shape the parser did not split on ("=== USERS === none", "=== SECTION 3").
+_STRAY_MARK = re.compile(r"^[ \t]*=== *(?:SECTION|USERS)\b.*$\n?", re.MULTILINE | re.IGNORECASE)
+
+
+def strip_markers(text: str) -> str:
+    return _STRAY_MARK.sub("", text or "").strip()
 
 
 def parse_written(content: str) -> tuple[dict[int, str], tuple[int, str] | None]:
@@ -413,10 +821,11 @@ def parse_written(content: str) -> tuple[dict[int, str], tuple[int, str] | None]
     users = None
     users_match = _USERS_MARK.search(content)
     if users_match:
-        line = content[users_match.end():].strip().splitlines()
+        rest = content[users_match.end():].strip().splitlines()
+        line = users_match.group(1).strip() or (rest[0] if rest else "")
         content = content[:users_match.start()]
-        if line and "|" in line[0]:
-            count, quote = line[0].split("|", 1)
+        if "|" in line:
+            count, quote = line.split("|", 1)
             digits = re.sub(r"[^\d]", "", count)
             if digits:
                 users = (int(digits), quote.strip().strip('"\u201c\u201d'))
@@ -424,26 +833,58 @@ def parse_written(content: str) -> tuple[dict[int, str], tuple[int, str] | None]
     marks = list(_SECTION_MARK.finditer(content))
     for index, mark in enumerate(marks):
         end = marks[index + 1].start() if index + 1 < len(marks) else len(content)
-        sections[int(mark.group(1))] = content[mark.end():end].strip()
+        sections[int(mark.group(1))] = strip_markers(content[mark.end():end])
     return sections, users
 
 
 AI_GUIDANCE = {
-    "executive_summary": "Two to four short paragraphs: the client's goals, the proposed Odoo solution, how much is "
-                         "standard versus custom, and the approach.",
+    "executive_summary": "Four sub-headings: \"### Purpose of the project\" (the client's business, current systems "
+                         "and processes if the facts name them, and why they are moving to Odoo), \"### Key "
+                         "highlights of the implementation\" (bullets: the modules proposed and what they bring, how "
+                         "much is standard versus custom, integrations, the approach), \"### Key outcomes after "
+                         "implementation\" (bullets, each a concrete business outcome for this client) and "
+                         "\"### Conclusion\" (one short paragraph).",
+    "challenges_outcomes": "Three sub-headings. \"### Current challenges\": a numbered list, one line per problem "
+                           "the client wants solved, as \"**Short title** \u2013 one-sentence description\" (merge "
+                           "duplicates, at most 10). \"### Outcomes after Odoo implementation\": a numbered list in "
+                           "the same order, one line per challenge, as \"**Short title** \u2013 how the proposed Odoo "
+                           "modules solve it\". \"### What you will achieve\": four to six bullets of business "
+                           "benefits.",
+    "module_features": "List 6 to 12 standard features of this Odoo module that matter for this client, one per "
+                       "line, as \"Feature name :: one-sentence description\". Base them on the documentation topics "
+                       "and the client's requirements given in the brief; only features this Odoo module really "
+                       "has. No other text.",
     "business_understanding": "The client's background, objectives, current situation and pain points, in our words.",
     "solution_overview": "The Odoo apps proposed and what each covers for this client, how custom and third-party "
                          "items fit around them, and the architecture if the RFP asks for it.",
+    "integration_systems": "List the external systems, devices or services Odoo must connect to in the brief's "
+                           "requirements, one per line, as \"System name :: data exchanged\" (name in two to five "
+                           "words, data in at most eight words, for example \"SAP SuccessFactors :: employee master "
+                           "data and org structure\"). At most 8; merge duplicates. If none is named, answer NONE.",
     "risks": "Five to eight bullets, each a risk specific to this project and its mitigation.",
-    "assumptions_exclusions": "Two bullet lists headed Assumptions and Exclusions. Merge duplicates; at most 15 "
-                              "assumptions and 10 exclusions.",
+    "risks_extra": "Our standard risks (scope, integrations, data migration, compliance, timeline) are already in "
+                   "the chapter. Add two to four risks specific to this project that those do not cover, as "
+                   "bullets \"**Risk** \u2013 mitigation\". Answer with the bullets only: no introduction.",
+    "assumptions_exclusions": "Two bullet lists under the sub-headings \"### Assumptions\" and \"### Exclusions\". "
+                              "Write them for the whole project: "
+                              "merge duplicates, generalise assumptions that only concern one requirement, and drop "
+                              "any that contradict the facts (for example \"no custom development\" while custom "
+                              "development is listed, or an edition other than the one stated). Assumptions say "
+                              "what the client provides or decides, never that the client does our work. At most "
+                              "15 assumptions and 10 exclusions.",
     "implementation_approach": "A generic Odoo implementation approach (phases, testing, training, go-live).",
+    "rfp_specific": "Answer only what this chapter's brief asks for, briefly. Do not repeat what the other chapters "
+                    "cover; refer to them by title instead. If the brief asks for material we must supply (a form, "
+                    "a certificate, a signature), write a placeholder for it. If the brief asks for no content of "
+                    "its own (it only asks to combine, package or submit the other chapters as one document), "
+                    "answer with the single word NONE.",
 }
 
 
 def _writing_prompt(version: str) -> str:
     return f"""You write sections of a vendor's proposal for an Odoo {version} implementation, answering a client RFP.
-Write as the vendor ("we"); call the client "the client" or by the placeholder used in the facts.
+We are the vendor submitting this proposal: write as "we". The client is the organisation that issued the RFP; call it
+by the placeholder given as Client in the facts, or "the client".
 
 Rules:
 1. Use only the facts given. Do not invent figures, dates, client details, company facts, certifications,
@@ -453,44 +894,130 @@ Rules:
 3. Follow each section's guidance and the RFP's brief, including length limits. Plain, specific business
    English; no marketing superlatives.
 4. Format: paragraphs separated by a blank line; bullet lines start with "- "; a line starting with "### " is a
-   sub-heading. No other markdown.
-5. Tokens like [ORG_1] or [PERSON_2] replace redacted names. Keep them exactly as they are.
+   sub-heading. No tables and no other markdown. Do not repeat the section title as the first line.
+5. Tokens like [ORG_1], [EMAIL_1] or [PHONE_1] replace redacted organisation names and contact details; keep
+   them exactly. Never name individual people and
+   never write [PERSON_n] tokens: refer to roles (the client's project lead, our project manager). People
+   mentioned in the RFP work for the client; never place them in our team.
+6. If the Odoo edition or hosting is "to be confirmed", do not assume one; say it will be agreed with the client.
+7. Write for the client. Never mention how this text was produced: no field names, no "facts", "passages" or
+   "documentation excerpts", no review status and no counts of items awaiting review.
+8. Durations, effort and plans in the facts are ours; never say the RFP set them. Do not claim there is no
+   custom development, custom field or integration when the facts list any.
+9. Offer only what the facts list: the Odoo apps in scope and the custom developments and integrations listed.
+   Do not present any other integration, connector, middleware or development as part of our solution; where a
+   client problem has no listed answer, say it will be confirmed with the client during analysis.
+10. Configuration, localisation, data migration, testing and training are our work: never assign them to the
+   client. The client provides information, data, decisions, sign-offs and its users' time.
 
 Answer in plain text, no JSON. Start each section with its marker line, e.g. "=== SECTION 1 ===", using the
 numbers given. After the last section add the line "=== USERS ===" followed by one line: the number of Odoo/ERP
 users if the facts state it, then " | ", then the exact words from the facts that state it; or "none"."""
 
 
-def section_requests(outline: dict, library: dict[str, str]) -> list[dict]:
+def section_requests(outline: dict, library: dict[str, str], modules: Sequence[dict] = (),
+                     integrations: Sequence[str] = ()) -> list[dict]:
     """AI-written pieces needed by the outline: one per (section, AI block).
 
     The implementation approach comes from the library; the LLM writes a generic one only while the
-    library has no methodology (and the review notes say so).
+    library has no methodology (and the review notes say so). Modules without a feature list in the
+    company's library get one written from the Odoo documentation topics and the client's requirements:
+    pass them as `modules` with "topics" and "requirements".
     """
     requests = []
     for index, section in enumerate(outline["sections"]):
+        others = "; ".join(
+            (f"{other['number']}. " if other.get("number") else "") + other["title"]
+            + f" ({', '.join(CATALOG[block]['title'] or 'other' for block in other['blocks'])})"
+            for position, other in enumerate(outline["sections"]) if position != index
+        )
         for block in section["blocks"]:
             source = CATALOG[block]["source"]
+            if block == "module_scope":
+                for module in modules:
+                    brief = (f"Odoo module: {module['label']}. Documentation topics: "
+                             f"{'; '.join(module.get('topics') or []) or 'none'}. Client requirements for it: "
+                             f"{'; '.join(module.get('requirements') or []) or 'none'}.")
+                    requests.append({"id": f"{index}:module_features:{module['app']}",
+                                     "title": f"{module['label']} features", "block": "module_features",
+                                     "guidance": AI_GUIDANCE["module_features"], "brief": brief[:1500]})
+                continue
             if source == "ai" or (block == "implementation_approach" and not (library.get("methodology") or "").strip()):
                 guidance = AI_GUIDANCE.get(block, "Answer what the RFP asks for in this chapter.")
-                requests.append({"id": f"{index}:{block}", "title": section["title"], "block": block,
-                                 "guidance": guidance, "brief": section["brief"]})
+                if block == "risks" and (library.get("risks") or "").strip():
+                    guidance = AI_GUIDANCE["risks_extra"]
+                request = {"id": f"{index}:{block}", "title": section["title"], "block": block,
+                           "guidance": guidance, "brief": section["brief"]}
+                if block == "rfp_specific":
+                    request["others"] = others
+                requests.append(request)
+    home = diagram_home(outline)
+    if integrations and home:
+        requests.append({"id": f"{home[0]}:integration_systems", "title": "External systems",
+                         "block": "integration_systems", "guidance": AI_GUIDANCE["integration_systems"],
+                         "brief": "Integration requirements: " + "; ".join(integrations)[:1500]})
     return requests
 
 
+# Where the project's architecture diagram goes: the first of these blocks in the outline.
+DIAGRAM_BLOCKS = ("architecture", "solution_overview", "module_scope")
+
+
+def diagram_home(outline: dict) -> tuple[int, str] | None:
+    for wanted in DIAGRAM_BLOCKS:
+        for index, section in enumerate(outline["sections"]):
+            if wanted in section["blocks"]:
+                return index, wanted
+    return None
+
+
+def integration_details(outline: dict, written: dict[str, dict]) -> list[tuple[str, str]]:
+    """(external system, data exchanged) the writer listed for the diagrams (still redacted)."""
+    home = diagram_home(outline)
+    entry = written.get(f"{home[0]}:integration_systems") if home else None
+    if not entry or declined(entry):
+        return []
+    found: dict[str, str] = {}
+    for line in (entry.get("text") or "").splitlines():
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d{1,2}[.)])\s*", "", line).replace("**", "").strip().rstrip(".")
+        name, _, data = (part.strip() for part in line.partition("::"))
+        if name and len(name) <= 60 and name.upper() != "NONE":
+            found.setdefault(name, data[:80])
+    return list(found.items())[:8]
+
+
+def integration_names(outline: dict, written: dict[str, dict]) -> list[str]:
+    return [name for name, _data in integration_details(outline, written)]
+
+
+def declined(entry: dict | None) -> bool:
+    """The writer found the chapter asks for no content of its own."""
+    return re.sub(r"\W", "", (entry or {}).get("text") or "").upper() == "NONE"
+
+
+def omitted_sections(outline: dict, written: dict[str, dict]) -> set[int]:
+    """RFP-specific chapters the writer declined: left out of the document."""
+    return {index for index, section in enumerate(outline["sections"])
+            if section["blocks"] == ["rfp_specific"] and declined(written.get(f"{index}:rfp_specific"))}
+
+
 def writing_key(request: dict, facts: str) -> str:
-    raw = json.dumps([request["title"], request["block"], request["guidance"], request["brief"], facts])
+    # The writing rules are part of the key: a section is rewritten when the rules change, not only its facts.
+    raw = json.dumps([request["title"], request["block"], request["guidance"], request["brief"],
+                      request.get("others", ""), facts, _writing_prompt("")])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 _NUMBER = re.compile(r"(?<![\w\[])\d[\d,]*(?:\.\d+)?")
+# Identifiers such as REQ-013, FR_12 or [ORG_3]: their digits are not figures.
+_IDENTIFIER = re.compile(r"\[[A-Z_]+_\d+\]|\b[A-Za-z]+[-_]\d[\w.-]*")
 
 
 def unsupported_numbers(text: str, facts: str) -> list[str]:
     """Figures in generated text that do not appear in the facts (small counts and years excepted)."""
     known = {match.replace(",", "") for match in _NUMBER.findall(facts)}
     found = []
-    for match in _NUMBER.findall(re.sub(r"\[[A-Z_]+_\d+\]", "", text)):
+    for match in _NUMBER.findall(_IDENTIFIER.sub(" ", text)):
         value = match.replace(",", "").rstrip(".")
         try:
             number = float(value)
@@ -527,6 +1054,7 @@ def write_sections(
         asks = "\n\n".join(
             f"Section {position}: {request['title']}\nguidance: {request['guidance']}"
             + (f"\nRFP brief: {request['brief']}" if request["brief"] else "")
+            + (f"\nOther chapters (do not repeat them): {request['others']}" if request.get("others") else "")
             for position, request in enumerate(batch, start=1)
         )
         message = f"## Facts\n{facts}\n\n## Sections to write\n{asks}"
@@ -575,6 +1103,36 @@ class DraftInputs:
     licence_users: int | None
     edition_note: str
     review_notes: list[str]
+    # Modules chapter: modules in scope, the company's feature library ({app: {"title", "features", "image"}})
+    # and the folder its images (and the blueprint's) are read from.
+    modules: list[dict] = field(default_factory=list)
+    app_features: dict[str, dict] = field(default_factory=dict)
+    assets_dir: Path | None = None
+    subtitle: str = "Proposal"
+    app_names: dict[str, str] = field(default_factory=dict)
+    # Full sentences for items split out of one RFP listing sentence ({item id: statement}).
+    statements: dict[str, str] = field(default_factory=dict)
+
+
+def requirement_wording(item: dict, statements: dict[str, str]) -> str:
+    """The requirement as the client reads it: a bare list element ("invoicing") becomes its full sentence."""
+    text = item.get("comparison_text") or ""
+    if item.get("comparison_kind") != "pain_point" and text == (item.get("source_text") or text):
+        return statements.get(str(item.get("id")), text)
+    return text
+
+
+_FEATURE_LINE = re.compile(r"^\s*(?:[-*\u2022]|\d{1,2}[.)])?\s*(.+?)\s*(?:::|\s[\u2013\u2014-]\s|:\s)\s*(.+)$")
+
+
+def parse_features(text: str) -> list[list[str]]:
+    """'Feature :: description' lines written by the model, as table rows."""
+    rows = []
+    for line in (text or "").splitlines():
+        match = _FEATURE_LINE.match(line.replace("**", ""))
+        if match and len(match.group(1)) <= 80:
+            rows.append([match.group(1).strip(), match.group(2).strip()])
+    return rows
 
 
 def _restore(text: str | None, replacements: dict[str, str]) -> str:
@@ -623,17 +1181,71 @@ def _paragraph(document, text: str, style: str | None = None):
     return paragraph
 
 
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_RULE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+_MD_TABLE_SEPARATOR = re.compile(r"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?$")
+_NUMBERED = re.compile(r"^(\d{1,2})[.)]\s+(.*)$")
+
+
+def _cells(line: str) -> list[str]:
+    return [cell.strip().replace("**", "") for cell in line.strip().strip("|").split("|")]
+
+
 def _rich_text(document, text: str, base_level: int) -> None:
-    for block in re.split(r"\n\s*\n", text.strip()):
-        lines = [line.rstrip() for line in block.splitlines() if line.strip()]
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("### "):
-                _heading(document, stripped[4:].strip(), min(base_level + 1, 9))
-            elif stripped.startswith(("- ", "* ", "\u2022 ")):
-                _paragraph(document, stripped[2:].strip(), "List Bullet")
-            else:
-                _paragraph(document, stripped)
+    """Paragraphs, bullets, numbered lists, headings and simple tables written as markdown."""
+    table: list[list[str]] = []
+
+    def flush_table() -> None:
+        if table:
+            width = max(len(row) for row in table)
+            rows = [row + [""] * (width - len(row)) for row in table]
+            _table(document, rows[0], rows[1:])
+            table.clear()
+
+    for line in text.strip().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.count("|") >= 2:
+            if not _MD_TABLE_SEPARATOR.match(stripped):
+                table.append(_cells(stripped))
+            continue
+        flush_table()
+        if not stripped or _MD_RULE.match(stripped):
+            continue
+        heading = _MD_HEADING.match(stripped)
+        numbered = _NUMBERED.match(stripped)
+        if heading:
+            depth = max(len(heading.group(1)) - 2, 1)
+            _heading(document, heading.group(2).replace("**", "").strip(), min(base_level + depth, 9))
+        elif stripped.startswith(("- ", "* ", "\u2022 ")):
+            _paragraph(document, stripped[2:].strip(), "List Bullet")
+        elif numbered:
+            _numbered(document, numbered.group(1), numbered.group(2).strip())
+        else:
+            _paragraph(document, stripped)
+    flush_table()
+
+
+def _numbered(document, number: str, text: str) -> None:
+    """A numbered line with its number written out, indented like a list item."""
+    from docx.shared import Inches
+
+    paragraph = _paragraph(document, f"{number}.\t{text}")
+    paragraph.paragraph_format.left_indent = Inches(0.35)
+    paragraph.paragraph_format.first_line_indent = Inches(-0.25)
+    paragraph.paragraph_format.tab_stops.add_tab_stop(Inches(0.35))
+
+
+def _drop_repeated_title(text: str, titles: Sequence[str]) -> str:
+    """The model sometimes opens a section with its own title; the document already has that heading."""
+    def norm(value: str) -> str:
+        value = re.sub(r"^(?:appendix|\d+(?:\.\d+)*)[.:]?\s*", "", value.strip().casefold())
+        return re.sub(r"\W+", " ", value).strip()
+
+    lines = text.strip().splitlines()
+    wanted = {norm(title) for title in titles if title}
+    if lines and norm(re.sub(r"^#+\s*|\*\*", "", lines[0])) in wanted:
+        return "\n".join(lines[1:]).strip()
+    return text
 
 
 def _table(document, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
@@ -655,88 +1267,325 @@ def _table(document, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> N
                 cell.paragraphs[0].add_run(text).font.highlight_color = WD_COLOR_INDEX.YELLOW
             else:
                 cell.paragraphs[0].add_run(text)
+    _fit_columns(document, table, headers, rows)
     document.add_paragraph()
+
+
+def _fit_columns(document, table, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
+    """Share the page width by how much text each column holds (a "#" column stays narrow)."""
+    from docx.shared import Emu, Inches
+
+    section = document.sections[-1]
+    width = int((section.page_width or Inches(8.5)) - (section.left_margin or 0) - (section.right_margin or 0))
+    weights, minimums = [], []
+    for column, header in enumerate(headers):
+        values = [str(row[column]) for row in rows if column < len(row) and row[column] is not None]
+        lengths = [len(value) for value in values]
+        average = sum(lengths) / len(lengths) if lengths else 0
+        weights.append(min(max(average, len(str(header)) * 0.8, 3), 60))
+        # Room for the longest word (headers are bold, so a little wider) plus the cell padding.
+        longest = max([len(word) for value in values for word in value.split()]
+                      + [len(word) * 1.1 for word in str(header).split()] + [1])
+        minimums.append(min(int(Inches(0.085) * longest + Inches(0.2)), width // 3))
+    spare = width - sum(minimums)
+    if spare < 0:
+        widths = [int(width * minimum / sum(minimums)) for minimum in minimums]
+    else:
+        # The rest of the page goes by how much text each column holds beyond its minimum.
+        wants = [max(weight * Inches(0.085) - minimum, 0) for weight, minimum in zip(weights, minimums)]
+        total = sum(wants) or len(wants)
+        widths = [minimum + int(spare * (want if sum(wants) else 1) / total)
+                  for minimum, want in zip(minimums, wants)]
+    table.autofit = False
+    for row in table.rows:
+        for cell, cell_width in zip(row.cells, widths):
+            cell.width = Emu(cell_width)
 
 
 def _days(hours: float, per_day: float) -> str:
     return f"{hours / per_day:,.1f}"
 
 
+_INTERNAL_WORDING = re.compile(
+    r"\b(?:the\s+)?(?:supplied|provided|retrieved|cited|given)?\s*(?:documentation\s+)?(?:passages?|excerpts?)\b",
+    re.I)
+TO_CONFIRM_REMARK = "To be confirmed with the client during analysis."
+
+
+def client_wording(text: str) -> str:
+    """Rationales talk about retrieved passages; the client should read about the Odoo documentation."""
+    return _INTERNAL_WORDING.sub("the Odoo documentation", text or "").replace("  ", " ").strip()
+
+
 def _remark(item: dict) -> str:
-    """The model's rationale, unless the consultant changed the fit: then their note (or a placeholder)."""
+    """The model's rationale, unless the consultant changed the fit: then their note (or a placeholder).
+
+    Rows without an approved fit get a neutral remark: the model's doubts are internal."""
     if fit_overridden(item):
         note = ((item.get("classification_review") or {}).get("note") or "").strip()
         return note or PLACEHOLDER.format("reason for this response")
-    return (item.get("classification") or {}).get("rationale") or ""
+    if not item_fit(item):
+        return TO_CONFIRM_REMARK
+    return client_wording((item.get("classification") or {}).get("rationale") or "")
 
 
-def _render_block(document, block: str, request_id: str, inputs: DraftInputs, level: int) -> None:
+HOSTING_WORDS = {"odoo_online": ("odoo online",), "odoo_sh": ("odoo.sh",), "on_premise": ("on-premise", "on premise"),
+                 "partner_cloud": ("managed by us", "partner cloud", "partner-managed")}
+
+
+def select_hosting(text: str, hosting: str) -> str:
+    """Keep the library's sub-section for the chosen hosting option and drop the other options' sub-sections."""
+    if hosting not in HOSTING_WORDS:
+        return text
+    parts = re.split(r"(?m)^(?=#{2,4} )", text)
+
+    def option(part: str) -> str | None:
+        heading = part.splitlines()[0].casefold() if part.startswith("#") else ""
+        return next((key for key, words in HOSTING_WORDS.items() if any(word in heading for word in words)), None)
+
+    if not any(option(part) == hosting for part in parts):
+        return text
+    return "".join(part for part in parts if option(part) in (None, hosting)).strip()
+
+
+def _picture(document, path: Path | bytes | None, caption: str = "") -> None:
+    """A full-width image (diagram), centred. Missing or unreadable files are skipped."""
+    if not path or (isinstance(path, Path) and not path.is_file()):
+        return
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Emu, Inches
+
+    section = document.sections[-1]
+    width = (section.page_width or Inches(8.5)) - (section.left_margin or 0) - (section.right_margin or 0)
+    source = io.BytesIO(path) if isinstance(path, bytes) else str(path)
+    try:
+        document.add_picture(source, width=Emu(min(int(width), int(Inches(6.3)))))
+    except Exception:  # Not an image python-docx can read.
+        return
+    document.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    if caption:
+        paragraph = document.add_paragraph()
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = paragraph.add_run(caption)
+        run.italic = True
+
+
+def integration_diagram(inputs: DraftInputs) -> bytes | None:
+    """Odoo and each external system of this project, with the data exchanged; none without integrations."""
+    systems = [(_restore(name, inputs.replacements), _restore(data, inputs.replacements))
+               for name, data in integration_details(inputs.outline, inputs.written)]
+    if not systems:
+        return None
+    from api import diagrams
+    try:
+        return diagrams.integration_flow(systems)
+    except Exception:  # A diagram must never stop the draft.
+        return None
+
+
+def timeline_diagram(milestones: Sequence[dict], weeks: int) -> bytes | None:
+    if not milestones:
+        return None
+    from api import diagrams
+    try:
+        return diagrams.timeline([(f"{number}. {row['milestone']}", row["start_week"], row["end_week"])
+                                  for number, row in enumerate(milestones, start=1)], weeks)
+    except Exception:  # A diagram must never stop the draft.
+        return None
+
+
+def architecture_diagram(inputs: DraftInputs) -> bytes | None:
+    """This project's architecture: its modules by area, custom work, external systems, hosting and edition."""
+    if not inputs.modules:
+        return None
+    from api import diagrams
+
+    groups: dict[str, list[str]] = {}
+    for module in inputs.modules:
+        area = CATEGORY_LABELS.get(module["category"]) or app_label(module["category"] or "Other")
+        groups.setdefault(area, []).append(module["label"])
+    custom = sum(1 for item in inputs.items if item_fit(item) in ("custom", "partial", "third_party"))
+    systems = [_restore(name, inputs.replacements) for name in integration_names(inputs.outline, inputs.written)]
+    edition = EDITIONS.get(inputs.settings.get("edition") or "") or "Odoo (edition to be confirmed)"
+    hosting = HOSTING.get(inputs.settings.get("hosting") or "") or "Hosting to be confirmed"
+    try:
+        return diagrams.architecture(groups=list(groups.items()), hosting=hosting, edition=edition,
+                                     custom_count=custom, integrations=systems)
+    except Exception:  # A diagram must never stop the draft.
+        return None
+
+
+def _asset(inputs: DraftInputs, name: str) -> Path | None:
+    if not name or not inputs.assets_dir:
+        return None
+    path = (inputs.assets_dir / name).resolve()
+    return path if inputs.assets_dir.resolve() in path.parents else None
+
+
+def _terms(document, inputs: DraftInputs, level: int) -> None:
+    """Terms and conditions from the library, plus the effort this estimate includes for integrations and migration."""
+    terms = (inputs.library.get("terms") or "").strip()
+    activity = (inputs.summary or {}).get("by_activity") or {}
+    development = float(activity.get("custom_development", 0))
+    integration = float(activity.get("integration", 0))
+    migration = float(activity.get("data_migration", 0))
+    included = []
+    kinds = " and ".join(kind for kind, hours in (("custom development", development), ("integrations", integration))
+                         if hours)
+    if kinds:
+        included.append(f"Our estimate includes {development + integration:,.0f} hours for {kinds}.")
+    if migration:
+        included.append(f"Data migration is estimated at {migration:,.0f} hours based on the information available; "
+                        "additional effort is agreed with the client before it is carried out.")
+    if not terms and not included:
+        return
+    _heading(document, "Terms and conditions", level + 1)
+    if terms:
+        _rich_text(document, terms, level + 1)
+    for line in included:
+        _paragraph(document, line, "List Bullet")
+
+
+def tidy_title(text: str) -> str:
+    text = re.sub(r"\(\s+", "(", " ".join(str(text or "").split()))
+    return re.sub(r"\s+\)", ")", text)
+
+
+def unique_features(rows: Sequence[Sequence[str]]) -> list[list[str]]:
+    """One row per feature name (ignoring case and punctuation), keeping the longer description."""
+    kept: dict[str, list[str]] = {}
+    for row in rows:
+        name = tidy_title(row[0]) if row else ""
+        key = re.sub(r"\W+", " ", name.casefold()).strip()
+        if not key:
+            continue
+        description = " ".join(str(row[1]).split()) if len(row) > 1 and row[1] else ""
+        if key not in kept:
+            kept[key] = [name, description]
+        elif len(description) > len(kept[key][1]):
+            kept[key][1] = description
+    return list(kept.values())
+
+
+def _module_scope(document, inputs: DraftInputs, section_index: int, level: int) -> None:
+    """Modules in scope: a list, then per module its feature table (company library or written from the Odoo
+    documentation) and its process diagram."""
+    if not inputs.modules:
+        _paragraph(document, PLACEHOLDER.format("modules in scope (approve the classification first)"))
+        return
+    _paragraph(document, "The solution comprises the following Odoo modules:")
+    for module in inputs.modules:
+        _paragraph(document, tidy_title((inputs.app_features.get(module["app"]) or {}).get("title") or module["label"]),
+                   "List Bullet")
+    for module in inputs.modules:
+        entry = inputs.app_features.get(module["app"]) or {}
+        title = tidy_title(entry.get("title") or module["label"])
+        _heading(document, title, level + 1)
+        features = unique_features([row for row in entry.get("features") or [] if row and row[0]])
+        if not features:
+            written = inputs.written.get(f"{section_index}:module_features:{module['app']}") or {}
+            features = unique_features(parse_features(_restore(written.get("text"), inputs.replacements)))
+        if features:
+            _table(document, ["Feature", "Description"], features)
+        else:
+            _paragraph(document, PLACEHOLDER.format(f"features of {module['label']}"))
+        image = _asset(inputs, entry.get("image") or "")
+        if image and image.is_file():
+            _picture(document, image)
+        elif features:
+            from api import diagrams
+            try:
+                _picture(document, diagrams.module_overview(title,
+                                                            [row[0] for row in features]))
+            except Exception:  # A diagram must never stop the draft.
+                pass
+
+
+def _render_block(document, block: str, request_id: str, inputs: DraftInputs, level: int,
+                  titles: Sequence[str] = ()) -> None:
     r = inputs.replacements
+    titles = [*titles, CATALOG[block]["title"]]
     per_day = float((inputs.summary or {}).get("hours_per_day") or 8)
     source = CATALOG[block]["source"]
     if source == "ai":
         written = inputs.written.get(request_id) or {}
-        text = _restore(written.get("text"), r)
+        text = _drop_repeated_title(_restore(strip_markers(written.get("text") or ""), r), titles)
         if block == "implementation_approach" and not text:
             text = PLACEHOLDER.format("implementation methodology")
+        standard = (inputs.library.get(LIBRARY_EXTRAS.get(block, "")) or "").strip()
+        if block == "risks" and standard:
+            _rich_text(document, standard, level)
+            if text:
+                _heading(document, "Project-specific risks", level + 1)
+                _rich_text(document, text, level + 1)
+            return
         _rich_text(document, text or PLACEHOLDER.format(CATALOG[block]["description"]), level)
+        if block == "assumptions_exclusions":
+            _terms(document, inputs, level)
         return
     if source == "library":
         texts = [inputs.library.get(key, "").strip() for key in LIBRARY_FOR_BLOCK.get(block, [])]
         texts = [text for text in texts if text]
+        if block == "architecture":
+            texts = [select_hosting(text, inputs.settings.get("hosting") or "") for text in texts]
         if texts:
             for text in texts:
                 _rich_text(document, text, level)
         elif block == "implementation_approach" and inputs.written.get(request_id, {}).get("text"):
-            _rich_text(document, _restore(inputs.written[request_id]["text"], r), level)
+            _rich_text(document, _drop_repeated_title(_restore(inputs.written[request_id]["text"], r), titles), level)
         else:
             _paragraph(document, PLACEHOLDER.format(LIBRARY_KEYS[LIBRARY_FOR_BLOCK[block][0]]))
         return
 
-    if block == "requirement_response":
+    if block == "module_scope":
+        _module_scope(document, inputs, int(request_id.split(":", 1)[0]), level)
+    elif block == "requirement_response":
+        # Internal ids (REQ-012) and page references mean nothing to the client: rows are numbered instead.
         rows = []
-        for item in inputs.items:
+        for number, item in enumerate(inputs.items, start=1):
             fit = item_fit(item) or "needs_review"
             classification = item.get("classification") or {}
             remark = _remark(item)
             if classification.get("gaps") and fit in ("partial", "custom"):
-                remark += " Gap: " + "; ".join(classification["gaps"])
-            rows.append([item.get("requirement_id"), _restore(item.get("source_reference"), r),
-                         _restore(item["comparison_text"], r), CLIENT_FIT_LABELS.get(fit, fit),
-                         ", ".join(classification.get("apps") or []), _restore(remark.strip(), r)])
-        _table(document, ["Ref", "RFP section", "Requirement", "Response", "Odoo apps", "Remarks"], rows)
+                remark += " To build: " + "; ".join(client_wording(gap) for gap in classification["gaps"])
+            apps = ", ".join(app_label(app, inputs.app_names) for app in classification.get("apps") or []) \
+                if item_fit(item) else ""
+            rows.append([number, _restore(requirement_wording(item, inputs.statements), r),
+                         CLIENT_FIT_LABELS.get(fit, fit),
+                         apps, _restore(remark.strip(), r)])
+        _table(document, ["#", "Requirement", "Response", "Odoo apps", "Remarks"], rows)
     elif block == "customisations":
         rows = []
         for item in inputs.items:
             fit = item_fit(item)
             if fit not in ("custom", "partial", "third_party"):
                 continue
-            gaps = "; ".join((item.get("classification") or {}).get("gaps") or []) or _remark(item)
-            hours = (item.get("estimate_review") or {}).get("hours") or (item.get("estimate") or {}).get("expected_hours")
-            rows.append([item.get("requirement_id"), _restore(item["comparison_text"], r),
-                         CLIENT_FIT_LABELS[fit], _restore(gaps, r), _days(hours, per_day) if hours else ""])
+            gaps = client_wording("; ".join((item.get("classification") or {}).get("gaps") or [])) or _remark(item)
+            rows.append([len(rows) + 1, _restore(requirement_wording(item, inputs.statements), r), CLIENT_FIT_LABELS[fit],
+                         _restore(gaps, r)])
         if rows:
-            _table(document, ["Ref", "Requirement", "Type", "What is built or integrated", "Person-days"], rows)
+            _table(document, ["#", "Requirement", "Type", "What is built or integrated"], rows)
         else:
             _paragraph(document, "All requirements in scope are met by standard Odoo or configuration.")
     elif block == "project_plan":
         if inputs.plan:
             _paragraph(document, "Indicative plan based on the effort estimate; it will be confirmed in the "
                                  "analysis phase.")
-            _table(document, ["Phase", "Start week", "Duration (weeks)", "Effort (person-days)"],
-                   [[row["label"], row["start_week"], row["weeks"], row["person_days"]] for row in inputs.plan])
+            _table(document, ["Phase", "Start week", "Duration (weeks)"],
+                   [[row["label"], row["start_week"], row["weeks"]] for row in inputs.plan])
         else:
             _paragraph(document, PLACEHOLDER.format("project plan (estimate the effort first)"))
     elif block == "clarifications":
         merged = (inputs.summary or {}).get("merged_questions")
         questions = (inputs.summary or {}).get("client_questions") or []
         if merged:
-            _table(document, ["Topic", "Question", "Relates to"],
-                   [[_restore(row["topic"], r), _restore(row["question"], r), ", ".join(row.get("about") or [])]
-                    for row in merged])
+            merged = group_by_topic(merged)
+            _table(document, ["#", "Topic", "Question"],
+                   [[number, _restore(row["topic"], r), _restore(row["question"], r)]
+                    for number, row in enumerate(merged, start=1)])
         elif questions:
-            _table(document, ["About", "Question"],
-                   [[row["requirement_id"], _restore(row["question"], r)] for row in questions])
+            _table(document, ["#", "Question"],
+                   [[number, _restore(row["question"], r)] for number, row in enumerate(questions, start=1)])
         else:
             _paragraph(document, "No clarifications at this stage.")
     elif block == "effort_estimate":
@@ -754,7 +1603,7 @@ def _effort_tables(document, inputs: DraftInputs, per_day: float) -> None:
     _paragraph(document, f"Estimated effort: {summary['total_days']:,.1f} person-days "
                          f"(likely range {low / per_day:,.0f}\u2013{high / per_day:,.0f} person-days).")
     _table(document, ["Area", "Person-days"],
-           [[app, _days(hours, per_day)] for app, hours in summary["by_app"].items()])
+           [[app_label(app, inputs.app_names), _days(hours, per_day)] for app, hours in summary["by_app"].items()])
     rows = [["Requirement-specific work", _days(summary["requirements_hours"], per_day)],
             ["Base setup of apps", _days(summary["app_setup_hours"], per_day)]]
     rows += [[row["name"].replace("_", " ").capitalize() + f" ({row['percent']:g}%)", _days(row["hours"], per_day)]
@@ -763,58 +1612,172 @@ def _effort_tables(document, inputs: DraftInputs, per_day: float) -> None:
     _table(document, ["Component", "Person-days"], rows)
 
 
-def _commercial_tables(document, inputs: DraftInputs, per_day: float) -> None:
-    settings = inputs.settings
-    currency = settings.get("currency") or inputs.outline["rules"].get("currency") or ""
-    rate = settings.get("day_rate")
-    rows = []
-    for row in inputs.plan:
-        amount = f"{row['person_days'] * rate:,.0f}" if rate else PLACEHOLDER.format("amount")
-        rows.append([row["label"], row["person_days"], f"{rate:,.0f}" if rate else PLACEHOLDER.format("day rate"),
-                     amount])
-    if inputs.summary:
-        total_days = inputs.summary["total_days"]
-        rows.append(["Total implementation services", total_days, "",
-                     f"{total_days * rate:,.0f}" if rate else PLACEHOLDER.format("total")])
-    _heading(document, "Implementation services", 2)
-    if currency:
-        _paragraph(document, f"Amounts in {currency}.")
-    _table(document, ["Phase", "Person-days", "Day rate", "Amount"], rows)
+# Implementation line items and the estimate's work they cover.
+LINE_ITEMS = (
+    ("Requirement gathering, analysis and planning", ("analysis_design",)),
+    ("Configuration and solution design", ("configuration", "other")),
+    ("Custom development", ("custom_development",)),
+    ("Integrations with third-party systems", ("integration",)),
+    ("Reports and dashboards", ("report",)),
+    ("Data migration", ("data_migration",)),
+    ("Testing and user acceptance", ("testing", "user_acceptance_testing")),
+    ("Functional training", ("training",)),
+    ("Go-live and hypercare support", ("go_live_support",)),
+    ("Project and change management", ("project_management",)),
+)
 
-    _heading(document, "Odoo subscription", 2)
-    apps = sorted({app for item in inputs.items if item_fit(item) in ESTIMABLE_FITS
-                   for app in (item.get("classification") or {}).get("apps") or []})
+
+def _money(amount: float | None, currency: str, what: str) -> str:
+    return f"{amount:,.0f} {currency}".strip() if amount else PLACEHOLDER.format(what)
+
+
+def _commercial_tables(document, inputs: DraftInputs, per_day: float, level: int = 2) -> None:
+    settings, summary = inputs.settings, inputs.summary
+    currency = (settings.get("currency") or inputs.outline["rules"].get("currency") or "").strip()
+    rate = settings.get("day_rate")
+    sub = min(level + 1, 9)
+    weeks = plan_weeks(inputs.plan)
+
+    _heading(document, "Implementation scope and timeline", level)
+    if summary:
+        work = dict(summary.get("by_activity") or {})
+        for row in summary.get("allowances") or []:
+            work[row["name"]] = work.get(row["name"], 0) + row["hours"]
+        rows = [[label, "Yes" if sum(float(work.get(name, 0)) for name in names) > 0 else "Not included"]
+                for label, names in LINE_ITEMS]
+        low, high = timeline_range(inputs.plan, summary)
+        if weeks:
+            rows.append(["Timeline", f"{low}\u2013{high} weeks" if low != high else f"{weeks} weeks"])
+        _table(document, ["Implementation line items", "Covered"], rows)
+
+        _heading(document, "Team configuration", sub)
+        team = team_configuration(summary, inputs.plan)
+        _table(document, ["Role", "People", "Engaged in", "Engagement (weeks)"],
+               [[row["role"], row["people"], weeks_text(row["start_week"], row["end_week"]), row["weeks"]]
+                for row in team]
+               + ([["Total duration", "", weeks_text(1, weeks), weeks]] if weeks else []))
+    else:
+        _paragraph(document, PLACEHOLDER.format("scope, timeline and team (run the estimate step first)"))
+
+    _heading(document, "Licence and hosting cost", sub)
     users = settings.get("licence_users") or inputs.licence_users
-    _paragraph(document, f"Apps in scope: {', '.join(apps) or 'to be confirmed'}. {inputs.edition_note}")
-    _table(document, ["Item", "Quantity", "Unit price", "Amount"], [
-        ["Odoo users", users or PLACEHOLDER.format("number of users"), PLACEHOLDER.format("price per user"),
-         PLACEHOLDER.format("amount")],
-        ["Hosting", "", PLACEHOLDER.format("hosting option and price"), ""],
+    licence_price = settings.get("licence_price")
+    hosting_price = settings.get("hosting_price")
+    edition = EDITIONS.get(settings.get("edition") or "")
+    hosting = HOSTING.get(settings.get("hosting") or "")
+    licence_total = users * licence_price if users and licence_price else None
+    _paragraph(document, inputs.edition_note)
+    _table(document, ["Item", "Users", "Cost per user per year", "Total per year"], [
+        [f"{edition or 'Odoo'} licence", users or PLACEHOLDER.format("number of users"),
+         _money(licence_price, currency, "price per user"), _money(licence_total, currency, "amount")],
     ])
-    _heading(document, "Support after go-live", 2)
-    _paragraph(document, PLACEHOLDER.format("support package and price"))
-    _heading(document, "Payment terms", 2)
-    _rich_text(document, inputs.library.get("payment_terms") or PLACEHOLDER.format("payment milestones"), 2)
+    _table(document, ["Hosting", "Description", "Cost per year"], [
+        [hosting or PLACEHOLDER.format("hosting option"),
+         "Managed Odoo cloud (development, staging, production)" if settings.get("hosting") == "odoo_sh" else "",
+         _money(hosting_price, currency, "hosting price")],
+    ])
+
+    _heading(document, "Overall cost summary", sub)
+    implementation = summary["total_days"] * rate if summary and rate else None
+    _table(document, ["Component", f"Cost ({currency})" if currency else "Cost"], [
+        ["Licensing (per year)", _money(licence_total, currency, "licence cost")],
+        ["Hosting (per year)", _money(hosting_price, currency, "hosting cost")],
+        ["Total implementation charges (one time)", _money(implementation, currency, "implementation price")],
+    ])
+    _rich_text(document, inputs.library.get("payment_terms") or PLACEHOLDER.format("payment milestones"), sub)
+
+    _heading(document, "Milestone plan", sub)
+    if inputs.plan:
+        custom_apps = {app for item in inputs.items if item_fit(item) in ("custom", "partial", "third_party")
+                       for app in (item.get("classification") or {}).get("apps") or []}
+        milestones = milestone_plan(inputs.plan, inputs.modules, sorted(custom_apps))
+        _table(document, ["Milestone", "Scope (modules and activities)", "Timeline"],
+               [[f"{number}. {row['milestone']}", row["scope"], weeks_text(row["start_week"], row["end_week"])]
+                for number, row in enumerate(milestones, start=1)])
+        _picture(document, timeline_diagram(milestones, weeks), "Indicative timeline")
+    else:
+        _paragraph(document, PLACEHOLDER.format("milestone plan (run the estimate step first)"))
+    deliverables = (inputs.library.get("deliverables") or "").strip()
+    if deliverables:
+        _heading(document, "Deliverables", sub)
+        _rich_text(document, deliverables, sub)
 
 
 def _cover(document, inputs: DraftInputs, subtitle: str) -> None:
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt
+
+    def lines_of(value: Any) -> list[str]:
+        return [line.strip() for line in str(value or "").splitlines() if line.strip()]
+
+    def centred(text: str, size: int | None = None, bold: bool = False, before: int = 0):
+        paragraph = _paragraph(document, text)
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        paragraph.paragraph_format.space_before = Pt(before)
+        for run in paragraph.runs:
+            run.bold = bold or None
+            if size:
+                run.font.size = Pt(size)
+        return paragraph
+
     try:
-        document.add_paragraph(inputs.title, style="Title")
+        title = document.add_paragraph(inputs.title, style="Title")
     except KeyError:
-        _heading(document, inputs.title, 0)
-    _paragraph(document, subtitle)
-    _paragraph(document, f"Prepared for: {inputs.client_name or PLACEHOLDER.format('client name')}")
-    _paragraph(document, f"Prepared by: {inputs.company_name or PLACEHOLDER.format('company name')}")
-    _paragraph(document, f"Date: {date.today():%d %B %Y}  \u00b7  Draft for internal review")
+        title = _heading(document, inputs.title, 0)
+    title.paragraph_format.space_before = Pt(96)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    centred(subtitle, 20, True, 12)
+    centred("from", 12, before=24)
+    centred(inputs.company_name or PLACEHOLDER.format("company name"), 14, True)
+    centred("to", 12, before=12)
+    centred(inputs.client_name or PLACEHOLDER.format("client name"), 14, True)
+    for line in lines_of(inputs.settings.get("client_contact")):
+        centred(line)
+    signature = lines_of(inputs.settings.get("prepared_by")) or ([inputs.company_name] if inputs.company_name else [])
+    for index, line in enumerate(["Prepared and submitted by", *signature, f"{date.today():%d %B %Y}"]):
+        paragraph = _paragraph(document, line)
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        if index == 0:
+            paragraph.paragraph_format.space_before = Pt(72)
+            for run in paragraph.runs:
+                run.bold = True
+
+
+def _table_of_contents(document) -> None:
+    """A Word table of contents field; Word fills it when the document is opened (updateFields)."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    heading = document.add_paragraph()
+    run = heading.add_run("Table of Contents")
+    run.bold, run.font.size = True, Pt(16)
+    paragraph = document.add_paragraph()
+
+    def element(tag: str, **attributes: str):
+        node = OxmlElement(tag)
+        for name, value in attributes.items():
+            node.set(qn(name), value)
+        return node
+
+    begin = paragraph.add_run()._r
+    begin.append(element("w:fldChar", **{"w:fldCharType": "begin", "w:dirty": "true"}))
+    instruction = paragraph.add_run()._r
+    text = element("w:instrText", **{"xml:space": "preserve"})
+    text.text = 'TOC \\o "1-2" \\h \\z \\u'
+    instruction.append(text)
+    paragraph.add_run()._r.append(element("w:fldChar", **{"w:fldCharType": "separate"}))
+    paragraph.add_run("Open in Word and press F9 (or right-click \u2192 Update Field) to build the table of contents.")
+    paragraph.add_run()._r.append(element("w:fldChar", **{"w:fldCharType": "end"}))
+    settings = document.settings.element
+    if settings.find(qn("w:updateFields")) is None:
+        settings.append(element("w:updateFields", **{"w:val": "true"}))
 
 
 def _review_page(document, notes: Sequence[str]) -> None:
-    from docx.enum.text import WD_BREAK
-
     _heading(document, "Internal review notes \u2014 delete this page before sending", 1)
     for note in notes or ["Nothing outstanding."]:
         _paragraph(document, note, "List Bullet")
-    document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
 
 
 def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[str, bytes]:
@@ -822,23 +1785,43 @@ def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[s
     from docx.enum.text import WD_BREAK
 
     separate = bool(inputs.outline["rules"].get("separate_pricing"))
-    keep_numbers = bool(inputs.outline["rules"].get("keep_numbering")) or inputs.outline.get("source") == "default"
+    keep_numbers = bool(inputs.outline["rules"].get("keep_numbering")) \
+        or inputs.outline.get("source") in ("default", "company")
     document = _blank_document(template)
-    _cover(document, inputs, "Proposal for an Odoo implementation")
+    _cover(document, inputs, inputs.subtitle)
     document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-    _review_page(document, [_restore(note, inputs.replacements) for note in inputs.review_notes])
+    _table_of_contents(document)
+    skipped = omitted_sections(inputs.outline, inputs.written)
+    home = diagram_home(inputs.outline)
+    renumber = inputs.outline.get("source") in ("default", "company")
+    counter = 0
     for index, section in enumerate(inputs.outline["sections"]):
+        if index in skipped:
+            continue
         # A pricing chapter stays (with a pointer) so the RFP's chapter numbering is kept.
         number = section["number"] if keep_numbers and section["number"] else ""
+        if number and renumber:
+            counter += 1
+            number = str(counter)
         title = _restore(section["title"], inputs.replacements)
-        _heading(document, f"{number}. {title}" if number else title, 1)
+        # Each chapter starts on a new page, as in a hand-made proposal.
+        _heading(document, f"{number}. {title}" if number else title, 1).paragraph_format.page_break_before = True
         for block in section["blocks"]:
             if block == "commercials" and separate:
                 _paragraph(document, "Prices are provided in a separate commercial document.")
                 continue
             if len(section["blocks"]) > 1 and CATALOG[block]["title"]:
                 _heading(document, CATALOG[block]["title"], 2)
-            _render_block(document, block, f"{index}:{block}", inputs, 2)
+            _render_block(document, block, f"{index}:{block}", inputs, 2, [section["title"]])
+            if home == (index, block):
+                _picture(document, architecture_diagram(inputs), "Solution architecture for this project")
+                _picture(document, integration_diagram(inputs), "Integrations and the data exchanged")
+        _picture(document, _asset(inputs, section.get("image") or ""))
+        for ref in section.get("refs") or []:
+            _paragraph(document, f"{CATALOG[ref['block']]['title']}: see {_restore(ref['see'], inputs.replacements)}.")
+    # Internal notes go last, so the client-facing pages keep the template's first-page layout.
+    document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+    _review_page(document, [_restore(note, inputs.replacements) for note in inputs.review_notes])
     documents = {"proposal": _to_bytes(document)}
     if separate:
         commercial = _blank_document(template)
@@ -862,9 +1845,13 @@ def _to_bytes(document) -> bytes:
 def review_notes(
     *, outline: dict, items: Sequence[dict], requirements: Sequence[dict], summary: dict | None,
     written: dict[str, dict], library: dict[str, str], settings: dict, licence: dict | None,
+    modules: Sequence[dict] = (), app_features: dict[str, dict] | None = None,
 ) -> list[str]:
     """What a human still has to check before the proposal goes out."""
-    notes = list(outline.get("notes") or [])
+    left_out = {request_id for index in omitted_sections(outline, written)
+                for request_id in outline["sections"][index]["request_ids"]}
+    notes = [note for note in outline.get("notes") or []
+             if not any(note.startswith(f"{request_id} was not placed") for request_id in left_out)]
     rules = outline.get("rules") or {}
     for label, key in (("Language", "language"), ("Currency", "currency"), ("Deadline", "deadline")):
         if rules.get(key):
@@ -899,11 +1886,32 @@ def review_notes(
                          + "; use Merge questions in step 5 for a short list by topic.")
     else:
         notes.append("No effort estimate yet: the plan, effort and commercial sections are placeholders.")
+    for index in sorted(omitted_sections(outline, written)):
+        section = outline["sections"][index]
+        notes.append(f"RFP chapter \u201c{section['title']}\u201d ({', '.join(section['request_ids']) or 'no id'}) "
+                     "was left out: it asks for no content beyond the other chapters.")
+    systems = integration_names(outline, written)
+    if systems:
+        notes.append("External systems in the architecture diagram were named by AI from the integration "
+                     f"requirements: {', '.join(systems)}. Check them.")
     for request_id, entry in written.items():
+        # Feature tables and system names have their own notes; their digits ("360 Feedback") are names.
+        if declined(entry) or request_id.endswith(":integration_systems") or ":module_features:" in request_id:
+            continue
         for flag in entry.get("flags") or []:
-            notes.append(f"Section {request_id.split(':', 1)[1].replace('_', ' ')}: {flag}")
+            notes.append(f"Section {request_id.split(':', 1)[1].replace('_', ' ').replace(':', ' ')}: {flag}")
     used_blocks = {block for section in outline["sections"] for block in section["blocks"]}
+    if "module_scope" in used_blocks:
+        generated = [m["label"] for m in modules if not ((app_features or {}).get(m["app"]) or {}).get("features")]
+        if generated:
+            notes.append(f"Feature tables for {', '.join(generated)} were written by AI from the Odoo documentation "
+                         "topics and this RFP's requirements; check them. Add good ones to the company's feature "
+                         "library (api/defaults/app_features.json) so every proposal reuses them.")
+        if not modules:
+            notes.append("No modules in scope: approve classification verdicts (or choose modules in the proposal "
+                         "settings) to fill the modules chapter.")
     needed = [key for block in LIBRARY_FOR_BLOCK if block in used_blocks for key in LIBRARY_FOR_BLOCK[block]]
+    needed += [key for block, key in LIBRARY_EXTRAS.items() if block in used_blocks]
     if "commercials" in used_blocks or rules.get("separate_pricing"):
         needed.append("payment_terms")
     needed.append("company_name")
@@ -913,8 +1921,37 @@ def review_notes(
             if key == "methodology":
                 note += " Until then the approach section is generic AI text."
             notes.append(note)
+    currency = (settings.get("currency") or "").strip()
+    required = (rules.get("currency") or "").strip()
+    if currency and required and currency.casefold() not in required.casefold() \
+            and required.casefold() not in currency.casefold():
+        notes.append(f"Currency conflict: the settings price in {currency} but the RFP asks for {required}. "
+                     "Change one of them before sending.")
     if not settings.get("day_rate"):
         notes.append("No day rate set: service amounts are placeholders.")
+    else:
+        per_day = float((summary or {}).get("hours_per_day") or 8)
+        rate = float(settings["day_rate"])
+        notes.append(f"Day rate {rate:,.0f} {currency or required} is per person-day of {per_day:g} hours "
+                     f"(= {rate / per_day:,.0f} per hour). Check it is not an hourly rate.")
+    if not settings.get("edition"):
+        notes.append("Odoo edition not set in the proposal settings: the text leaves it to be confirmed.")
+    elif settings.get("edition") == "community":
+        enterprise = [str(i.get("requirement_id")) for i in items
+                      if item_fit(i) and (i.get("classification") or {}).get("edition") == "enterprise"]
+        if enterprise:
+            notes.append(f"Edition is Community, but {len(enterprise)} answer(s) rely on Enterprise features: "
+                         + ", ".join(enterprise[:15]))
+    if not settings.get("hosting"):
+        notes.append("Hosting not set in the proposal settings: the text leaves it to be confirmed"
+                     + (" and the architecture chapter lists every hosting option." if "architecture" in used_blocks
+                        else "."))
+    if "commercials" in used_blocks or rules.get("separate_pricing"):
+        missing = [label for key, label in (("licence_price", "licence price per user per year"),
+                                            ("hosting_price", "hosting cost per year")) if not settings.get(key)]
+        if missing:
+            notes.append(f"Not set in the proposal settings: {' and '.join(missing)}; the cost tables show "
+                         "placeholders.")
     if licence and not settings.get("licence_users"):
         notes.append(f"User count {licence['count']} taken from the RFP: \u201c{licence['quote']}\u201d. Confirm it.")
     notes.append("Highlighted [To be provided: \u2026] text must be completed or removed.")

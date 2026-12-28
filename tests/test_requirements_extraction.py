@@ -35,7 +35,11 @@ def test_business_terms_are_kept_and_names_are_masked(vocabulary):
     result = rx.redact_sections(sections, vocabulary)
 
     assert "abhinandan.kumar@example.com" not in result.text
-    assert "[EMAIL]" in result.text and "[PHONE]" in result.text
+    assert "[EMAIL_1]" in result.text and "Phone: [PHONE_1]" in result.text
+    # The originals are kept locally so the proposal can restore them.
+    assert result.replacements["[EMAIL_1]"] == "abhinandan.kumar@example.com"
+    assert result.replacements["[PHONE_1]"] == "+91 98765 43210"
+    assert rx.restore_redactions(result.blocks[0]["text"], result.replacements).endswith("abhinandan.kumar@example.com")
     assert "Abhinandan Kumar" not in result.text
     assert "Sales Orders" in result.text and "Internal Orders" in result.text
     # Every occurrence of a masked name is replaced, not only those NER spotted.
@@ -199,3 +203,35 @@ def test_redaction_is_deterministic(vocabulary):
     for _ in range(3):
         again = rx.redact_sections(sections, vocabulary)
         assert again.text == first.text and again.replacements == first.replacements
+
+
+def test_items_split_from_one_listing_sentence_get_that_sentence_back():
+    from api.requirements_extraction import list_statements
+
+    context = ("Automation & Efficiency\nAutomate repetitive tasks such as invoicing, payroll, inventory updates, "
+               "customer\nrelationship management and procurement to reduce manual work and human error.")
+    other_context = "Automate repetitive tasks such as invoicing, payroll, inventory updates, customer\nrelationship"
+    items = [{"id": "a", "requirement_text": "invoicing", "source_index": 4, "source_context": context},
+             {"id": "b", "requirement_text": "payroll", "source_index": 4, "source_context": other_context},
+             {"id": "c", "requirement_text": "customer relationship management", "source_index": 4,
+              "source_context": context},
+             {"id": "d", "requirement_text": "procurement", "source_index": 4, "source_context": context},
+             {"id": "e", "requirement_text": "inventory updates", "source_index": 4, "source_context": context}]
+    statements = list_statements(items)
+    assert statements["a"] == "Automate repetitive tasks such as invoicing to reduce manual work and human error."
+    assert statements["c"] == ("Automate repetitive tasks such as customer relationship management to reduce manual "
+                               "work and human error.")
+    # Its own context cuts the sentence off; a sibling's context holds all of it.
+    assert statements["b"] == "Automate repetitive tasks such as payroll to reduce manual work and human error."
+
+    # A list laid out like a table has no sentence around it: the items keep their own wording.
+    table = "1.) FINANCE\nGeneral Ledger (GL), Accounts Payable (AP),\nAccount Receivable (AR), [ORG_2]"
+    rows = [{"id": str(n), "requirement_text": text, "source_index": 7, "source_context": table}
+            for n, text in enumerate(["General Ledger (GL)", "Accounts Payable (AP)", "Account Receivable (AR)"])]
+    assert list_statements(rows) == {}
+    title_case = "7.) FIELD SERVICE\nOnsite Service Management, Service Request Management, Spares Parts Inventory"
+    rows = [{"id": str(n), "requirement_text": text, "source_index": 8, "source_context": title_case}
+            for n, text in enumerate(["Onsite Service Management", "Service Request Management"])]
+    assert list_statements(rows) == {}
+    # A single item, or text that is more than a list element, is left alone.
+    assert list_statements(items[:1]) == {}

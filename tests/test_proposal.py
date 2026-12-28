@@ -122,6 +122,17 @@ def test_parse_written_handles_missing_sections_and_no_users():
     assert sections == {2: "Second", 1: "First"} and users is None
 
 
+def test_users_marker_on_one_line_is_parsed_and_never_printed():
+    sections, users = pr.parse_written("=== SECTION 1 ===\nFirst\n=== USERS === 120 | 120 users")
+    assert sections == {1: "First"} and users == (120, "120 users")
+    sections, users = pr.parse_written("=== SECTION 1 ===\nFirst\n=== USERS === none")
+    assert sections == {1: "First"} and users is None
+    # A text cached before the fix still holds the marker: it is stripped when the document is built.
+    written = {"0:executive_summary": {"text": "Summary text\n=== USERS === none", "flags": []}}
+    text = _text(pr.build_documents(_inputs(pr.default_outline(), written=written))["proposal"])
+    assert "Summary text" in text and "USERS" not in text
+
+
 def test_implementation_approach_is_written_only_without_a_methodology():
     outline = pr.default_outline()
     with_library = {r["block"] for r in pr.section_requests(outline, {"methodology": "Our method"})}
@@ -172,7 +183,7 @@ def test_documents_restore_names_highlight_placeholders_and_split_pricing():
     assert "Prices are provided in a separate commercial document." in text
     assert "[To be provided: Client references" in text  # empty library entry
     commercial = _text(documents["commercial"])
-    assert "[To be provided: day rate]" in commercial and "150" in commercial
+    assert "[To be provided: implementation price]" in commercial and "150" in commercial
     highlighted = [run for paragraph in Document(io.BytesIO(documents["proposal"])).paragraphs
                    for run in paragraph.runs if run.text.startswith("[To be provided")]
     assert highlighted and all(run.font.highlight_color is not None for run in highlighted)
@@ -183,7 +194,7 @@ def test_day_rate_fills_amounts_in_a_single_document():
     documents = pr.build_documents(_inputs(outline, settings={"day_rate": 500, "currency": "INR"}))
     assert set(documents) == {"proposal"}
     text = _text(documents["proposal"])
-    assert "Amounts in INR." in text and "10,000" in text  # 20 person-days x 500
+    assert "10,000 INR" in text  # 20 person-days x 500
 
 
 def test_template_body_is_replaced_but_styles_kept(tmp_path):
@@ -235,7 +246,483 @@ def test_clarifications_use_the_merged_questions_when_current():
                "about": ["R2", "R7"], "merged_from": 2}]
     text = _text(pr.build_documents(_inputs(pr.default_outline(),
                                             summary={**base.summary, "merged_questions": merged}))["proposal"])
-    assert "How many incentive slabs does Acme GmbH use?" in text and "R2, R7" in text
+    assert "How many incentive slabs does Acme GmbH use?" in text and "R2, R7" not in text
     assert "How many slabs for Acme GmbH?" not in text
     # Without a current merged list the original questions are used.
     assert "How many slabs for Acme GmbH?" in _text(pr.build_documents(base)["proposal"])
+
+
+def test_outline_uses_each_block_once_and_keeps_rules_out_of_the_chapters():
+    requests = [
+        {"id": "R1", "kind": "submission_instruction", "text": "Questions until 22 August", "source": ""},
+        {"id": "R2", "kind": "response_content_request", "text": "Technical solution", "source": ""},
+        {"id": "R3", "kind": "response_content_request", "text": "Process model", "source": ""},
+        {"id": "R4", "kind": "response_content_request", "text": "Compile everything into one offer document",
+         "source": ""},
+        {"id": "R5", "kind": "response_content_request", "text": "Filled-in bidder response list", "source": ""},
+    ]
+    payload = {
+        "sections": [
+            {"number": "1", "title": "Submission instructions", "blocks": ["rfp_specific"], "request_ids": ["R1"]},
+            {"number": "2", "title": "Technical solution", "blocks": ["solution_overview", "implementation_approach"],
+             "request_ids": ["R2"]},
+            {"number": "3", "title": "Process model", "blocks": ["implementation_approach", "risks"],
+             "request_ids": ["R3"]},
+            {"number": "4", "title": "Bidder response list", "blocks": ["requirement_response"], "request_ids": ["R5"]},
+        ],
+        "rule_ids": ["R4"],
+        "rules": {"keep_numbering": True},
+    }
+    outline = pr.plan_outline(requests, api_key="x", model="m", client=fake_client(payload), throttle=False)
+    titles = [section["title"] for section in outline["sections"]]
+    assert "Submission instructions" not in titles  # a rule, not a chapter
+    assert not any("R4" in section["request_ids"] for section in outline["sections"])
+    assert any("R4" in note and "submission rule" in note for note in outline["notes"])
+    process = next(section for section in outline["sections"] if section["title"] == "Process model")
+    assert process["blocks"] == ["risks"]
+    assert process["refs"] == [{"block": "implementation_approach", "see": "2. Technical solution"}]
+    # The response list is the matrix, so no extra appendix for it.
+    assert "Appendix: Requirement compliance matrix" not in titles
+
+    document = pr.build_documents(_inputs(outline, library={"methodology": "Six phases."}))["proposal"]
+    text = _text(document)
+    assert text.count("Six phases.") == 1
+    assert "Implementation approach: see 2. Technical solution." in text
+
+
+def test_library_sections_left_out_by_the_rfp_become_appendices():
+    outline = {"sections": [{"number": "1", "title": "Solution", "blocks": ["solution_overview"], "refs": [],
+                             "request_ids": [], "brief": ""}], "rules": {}, "source": "rfp", "notes": []}
+    library = {"support": "Three months of free support.", "data_protection": "ISO 27001 controls.", "references": ""}
+    completed = pr.complete_outline(outline, library)
+    titles = [section["title"] for section in completed["sections"]]
+    assert titles == ["Solution", "Appendix: Support and warranty", "Appendix: Data protection and security"]
+    assert pr.complete_outline(completed, library) == completed  # idempotent
+    assert len(outline["sections"]) == 1  # the cached outline is not changed
+
+
+def test_identifiers_are_not_flagged_as_figures():
+    assert pr.unsupported_numbers("REQ-013 and REQ-065 need FR_12 and section 4.2; 75 users.", "") == ["75"]
+
+
+def test_markdown_tables_deep_headings_and_numbered_lists_are_rendered():
+    written = {"0:executive_summary": {"text": (
+        "### Executive summary\n#### Configuration (standard)\n1. First step\n2. Second step\n\n"
+        "| Phase | Duration |\n| --- | --- |\n| Analysis | 2 weeks |\n---\nClosing line"), "flags": []}}
+    content = pr.build_documents(_inputs(pr.default_outline(), written=written))["proposal"]
+    document = Document(io.BytesIO(content))
+    paragraphs = [(p.style.name, p.text) for p in document.paragraphs]
+    assert ("Heading 4", "Configuration (standard)") in paragraphs
+    assert ("Normal", "1.\tFirst step") in paragraphs and ("Normal", "2.\tSecond step") in paragraphs
+    assert not any(text.startswith(("#", "|", "---")) for _, text in paragraphs)
+    assert not any(text == "Executive summary" and style != "Heading 1" for style, text in paragraphs)
+    cells = [[cell.text for cell in row.cells] for table in document.tables for row in table.rows]
+    assert ["Phase", "Duration"] in cells and ["Analysis", "2 weeks"] in cells
+
+
+def test_each_numbered_list_starts_from_its_own_numbers():
+    written = {"0:executive_summary": {"text": "1. Alpha\n2. Beta\n\nBetween\n\n1. Gamma", "flags": []}}
+    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline(), written=written))["proposal"]))
+    texts = [p.text for p in document.paragraphs]
+    assert "1.\tGamma" in texts and "3.\tGamma" not in texts
+
+
+def test_client_facing_wording():
+    unreviewed = {**approved("r9", "custom", "Biometric integration"), "classification_review": {}}
+    unreviewed["classification"]["rationale"] = "The supplied passages do not mention biometric devices."
+    assert pr._remark(unreviewed) == pr.TO_CONFIRM_REMARK
+    reviewed = approved("r8", "standard", "GL")
+    reviewed["classification"]["rationale"] = "The supplied passages describe journals."
+    assert pr._remark(reviewed) == "the Odoo documentation describe journals."
+
+    items = [approved("r1", "standard", "GL for [ORG_1]"),
+             {**approved("r2", "custom", "X", apps=["field_service"]), "classification_review": {}}]
+    requirements = [{"record_kind": "requirement", "requirement_text": "[ORG_1] needs [ORG_2] data", "review_status": ""},
+                    {"record_kind": "project_context", "requirement_text": "[ORG_1] has 3 plants", "review_status": ""}]
+    facts = pr.build_facts(items, requirements, None, [], "20.0", client=pr.client_token(requirements),
+                           edition="enterprise")
+    text = pr.facts_text(facts)
+    assert "_" not in text.replace("[ORG_1]", "").replace("[ORG_2]", "")
+    assert "Client (the organisation that issued the RFP): [ORG_1]" in text
+    assert "Odoo edition: Odoo Enterprise" in text and "Hosting: to be confirmed" in text
+    assert "Standard: 1" in text and "To be confirmed: 1" in text
+    assert "Field Service" not in text  # apps of unreviewed rows are not proposed
+
+
+def test_review_notes_catch_currency_rate_and_edition_conflicts():
+    outline = pr.default_outline()
+    outline["rules"]["currency"] = "EUR"
+    item = approved("r1", "standard", "Payroll", edition="enterprise")
+    notes = "\n".join(pr.review_notes(outline=outline, items=[item], requirements=[], summary={"hours_per_day": 8.5},
+                                      written={}, library={}, settings={"currency": "INR", "day_rate": 100,
+                                                                        "edition": "community"}, licence=None))
+    assert "Currency conflict" in notes and "EUR" in notes
+    assert "Day rate 100 INR is per person-day of 8.5 hours" in notes
+    assert "Edition is Community, but 1 answer(s) rely on Enterprise features: R1" in notes
+
+
+def test_cover_lists_who_prepared_it():
+    content = pr.build_documents(_inputs(pr.default_outline(), company_name="Ahex",
+                                         settings={"prepared_by": "A. Person\nSales lead"}))["proposal"]
+    text = _text(content)
+    assert "Prepared and submitted by\nA. Person\nSales lead" in text and "from\nAhex\nto\nAcme GmbH" in text
+
+
+def test_template_from_pdf_copies_page_header_footer_logo_and_fonts():
+    import pymupdf
+
+    from api import pdf_template
+
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 10), False)
+    pixmap.set_rect(pixmap.irect, (200, 30, 30))
+    logo = pixmap.tobytes("png")
+    pdf = pymupdf.open()
+    for number in range(1, 6):
+        page = pdf.new_page(width=595, height=842)
+        page.insert_image(pymupdf.Rect(72, 30, 523, 40), stream=logo, keep_proportion=False)
+        page.insert_text((240, 820), f"example.com | Page {number}", fontsize=8)
+        if number == 1:
+            page.insert_image(pymupdf.Rect(220, 120, 375, 180), stream=logo)
+            page.insert_text((72, 400), "Proposal title", fontsize=30, fontname="hebo")
+        else:
+            page.insert_text((72, 130), f"Chapter {number} heading", fontsize=16, fontname="hebo")
+            page.insert_text((72, 160), "Second heading", fontsize=16, fontname="hebo")
+            for line in range(30):
+                page.insert_text((72, 150 + line * 20), "Body text line " * 5, fontsize=11)
+    content, summary = pdf_template.template_from_pdf(pdf.tobytes())
+    assert summary["page"] == "595 x 842 pt"
+    assert summary["header"] == ["image (451 pt wide)"]
+    assert summary["footer"] == ["text: example.com | Page 2 (page number)"]
+    assert summary["cover_images"] == 2 and summary["body_font"].endswith("11 pt")
+
+    document = Document(io.BytesIO(content))
+    section = document.sections[0]
+    assert round(section.page_width.pt) == 595 and section.different_first_page_header_footer
+    footer_xml = section.footer._element.xml
+    assert "PAGE" in footer_xml and "example.com | Page " in section.footer.paragraphs[0].text
+    assert "graphicData" in section.header._element.xml
+    assert document.styles["Heading 1"].font.size.pt == 16
+    assert document.styles["Title"].font.size.pt == 30
+
+
+def test_client_details_and_contact_are_restored_locally():
+    replacements = {"[ORG_1]": "Acme GmbH", "[ORG_2]": "Tally", "[PERSON_1]": "A. Person",
+                    "[EMAIL_1]": "a.person@acme.example", "[PHONE_1]": "+49 30 1234567"}
+    requirements = [{"requirement_text": "[ORG_1] replaces [ORG_2]; [ORG_1] contact [PERSON_1], [EMAIL_1]"}]
+    details = pr.client_details(requirements, replacements)
+    assert [(row["kind"], row["value"]) for row in details] == [
+        ("Organisation", "Acme GmbH"), ("Organisation", "Tally"), ("Person", "A. Person"),
+        ("E-mail", "a.person@acme.example"), ("Phone", "+49 30 1234567")]
+    assert details[0]["mentions"] == 2
+
+    written = {"0:executive_summary": {"text": "Send questions to [EMAIL_1].", "flags": []}}
+    content = pr.build_documents(_inputs(pr.default_outline(), written=written, replacements=replacements,
+                                         settings={"client_contact": "A. Person\na.person@acme.example"}))
+    text = _text(content["proposal"])
+    assert "Send questions to a.person@acme.example." in text
+    assert "Acme GmbH\nA. Person\na.person@acme.example" in text and "[EMAIL_1]" not in text
+
+
+BLUEPRINT = {"title": "Implementation of Odoo ERP Solution", "sections": [
+    {"title": "Company Profile", "blocks": ["company_profile"]},
+    {"title": "Executive Summary", "blocks": ["executive_summary"]},
+    {"title": "Scope of Work", "blocks": ["challenges_outcomes", "module_scope", "customisations"]},
+    {"title": "Architecture", "blocks": ["architecture"], "image": "images/arch.png"},
+    {"title": "Estimation and Pricing", "blocks": ["commercials"]},
+    {"title": "Notes", "blocks": ["assumptions_exclusions"]},
+    {"title": "Requirement Compliance Matrix", "blocks": ["requirement_response"], "annex": True},
+]}
+
+
+def test_company_structure_places_the_rfps_requests_in_the_blueprint():
+    rfp = {"sections": [
+        {"number": "1", "title": "Our understanding", "blocks": ["business_understanding"], "refs": [],
+         "request_ids": ["REQ-1"], "brief": "Describe the client's goals"},
+        {"number": "2", "title": "Signed declaration", "blocks": ["rfp_specific"], "refs": [],
+         "request_ids": ["REQ-2"], "brief": "Signed declaration of conformity"},
+        {"number": "3", "title": "Prices", "blocks": ["effort_estimate"], "refs": [], "request_ids": ["REQ-3"],
+         "brief": ""},
+    ], "rules": {**pr._Rules().model_dump(), "separate_pricing": True, "currency": "EUR"},
+        "notes": [pr.PRICING_NOTE], "rule_ids": ["REQ-9"]}
+    outline = pr.company_outline(BLUEPRINT, rfp)
+    titles = [(section["number"], section["title"]) for section in outline["sections"]]
+    assert titles[:6] == [("1", "Company Profile"), ("2", "Executive Summary"), ("3", "Scope of Work"),
+                          ("4", "Architecture"), ("5", "Estimation and Pricing"), ("6", "Notes")]
+    # RFP-specific chapters follow the company's chapters; annexes are lettered and come last.
+    assert titles[6] == ("7", "Signed declaration")
+    assert titles[7] == ("", "Annexure A: Requirement Compliance Matrix")
+    assert titles[8] == ("", "Annexure B: Clarifications requested")  # core block the blueprint lacked
+    summary = outline["sections"][1]
+    assert summary["request_ids"] == ["REQ-1"] and "Describe the client's goals" in summary["brief"]
+    assert outline["sections"][4]["request_ids"] == ["REQ-3"]
+    assert outline["sections"][3]["image"] == "images/arch.png"
+    # Our structure has a pricing chapter, so pricing is no longer forced into a separate document.
+    assert outline["rules"]["separate_pricing"] is False and outline["rules"]["currency"] == "EUR"
+    assert pr.PRICING_NOTE not in outline["notes"] and outline["rule_ids"] == ["REQ-9"]
+    assert outline["source"] == "company"
+
+
+def test_modules_in_scope_leave_out_platform_and_covered_apps_in_business_order():
+    items = [approved("r1", "standard", "Payslips", apps=["payroll"]),
+             approved("r2", "standard", "Leads", apps=["crm", "contacts"]),
+             approved("r3", "custom", "Pipeline", apps=["crm", "users"]),
+             approved("r4", "standard", "Ledger", apps=["accounting", "documents"]),
+             {**approved("r5", "standard", "Rejected", apps=["fleet"]), "classification_review": {}}]
+    items[4]["classification"]["fit"] = "needs_review"
+    summary = {"by_app": {"crm": 40, "payroll": 10, "accounting": 30},
+               "app_setup": [{"app": "documents", "covered_by": "accounting"}]}
+    categories = {"payroll": "hr", "crm": "sales", "contacts": "essentials", "users": "general",
+                  "accounting": "finance", "documents": "productivity", "fleet": "hr"}
+    modules = pr.modules_in_scope(items, summary, categories)
+    assert [m["app"] for m in modules] == ["crm", "accounting", "payroll"]
+    assert modules[0] == {"app": "crm", "label": "Crm", "category": "sales", "hours": 40.0, "count": 2}
+    chosen = pr.modules_in_scope(items, summary, categories, ["payroll", "fleet"])
+    assert [m["app"] for m in chosen] == ["payroll", "fleet"]
+
+
+def test_team_timeline_and_milestones_come_from_the_estimate():
+    summary = {"hours_per_day": 8, "total_hours": 800, "range_80": [640, 1000],
+               "by_activity": {"analysis_design": 80, "configuration": 200, "custom_development": 160,
+                               "testing": 40},
+               "allowances": [{"name": "project_management", "hours": 80},
+                              {"name": "training", "hours": 40}]}
+    plan = pr.phase_plan(summary, 3)
+    weeks = pr.plan_weeks(plan)
+    assert pr.timeline_range(plan, summary) == (round(weeks * 0.8), -(-weeks * 1000 // 800))
+    team = {row["role"]: row for row in pr.team_configuration(summary, plan)}
+    assert list(team) == ["Project manager", "Functional consultant", "Developer (Odoo/Python)", "QA / tester"]
+    assert team["Developer (Odoo/Python)"]["person_weeks"] == 4  # 160 h / 8 / 5
+    assert team["Functional consultant"]["person_weeks"] == 8  # (80 + 200 + 40) h
+    # Each role is engaged for the weeks of the phases it works in, not for its effort alone.
+    phases = {row["phase"]: row for row in plan}
+    assert (team["Project manager"]["start_week"], team["Project manager"]["end_week"]) == (1, weeks)
+    testing = phases["testing"]
+    assert (team["QA / tester"]["start_week"], team["QA / tester"]["weeks"]) == (testing["start_week"], testing["weeks"])
+    build = phases["build"]
+    assert team["Developer (Odoo/Python)"]["start_week"] == build["start_week"]
+    for row in team.values():
+        assert row["end_week"] <= weeks and row["people"] * row["weeks"] >= row["person_weeks"] - 1
+    modules = [{"app": "crm", "label": "CRM", "category": "sales", "hours": 100},
+               {"app": "sales", "label": "Sales", "category": "sales", "hours": 50},
+               {"app": "accounting", "label": "Accounting", "category": "finance", "hours": 150}]
+    milestones = pr.milestone_plan(plan, modules, ["accounting"])
+    names = [row["milestone"] for row in milestones]
+    assert names[0] == "Analysis and solution design" and "CRM, Sales, Accounting" in milestones[0]["scope"]
+    waves = [row for row in milestones if row["milestone"].startswith("Module-wise")]
+    build = next(row for row in plan if row["phase"] == "build")
+    assert waves[0]["start_week"] == build["start_week"]
+    assert waves[-1]["end_week"] == build["start_week"] + build["weeks"] - 1
+    if len(waves) == 2:
+        assert "CRM, Sales" in waves[0]["scope"] and "custom developments" in waves[1]["scope"]
+    assert pr.weeks_text(3, 3) == "Week 3" and pr.weeks_text(3, 5) == "Weeks 3\u20135"
+
+
+def test_company_draft_has_modules_with_features_and_images_and_no_internal_ids(tmp_path):
+    import pymupdf
+
+    image = tmp_path / "images" / "crm.png"
+    image.parent.mkdir()
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 30), False)
+    pixmap.set_rect(pixmap.irect, (40, 90, 200))
+    image.write_bytes(pixmap.tobytes("png"))
+    (tmp_path / "images" / "arch.png").write_bytes(pixmap.tobytes("png"))
+    outline = pr.company_outline(BLUEPRINT, pr.default_outline())
+    modules = [{"app": "crm", "label": "Crm", "category": "sales", "hours": 10, "count": 1},
+               {"app": "accounting", "label": "Accounting", "category": "finance", "hours": 10, "count": 1}]
+    scope_index = next(i for i, s in enumerate(outline["sections"]) if "module_scope" in s["blocks"])
+    written = {f"{scope_index}:module_features:accounting": {
+        "text": "Journals :: Record entries per journal.\n- **Bank sync** :: Import statements.", "flags": []}}
+    library = {"company_profile": "We are an Odoo partner.", "terms": "- Payment terms in the contract.",
+               "architecture": "Three tiers.\n\n### Odoo.sh\nManaged cloud.\n\n### On-premise\nYour servers.",
+               "deliverables": "- A configured Odoo system"}
+    inputs = _inputs(outline, modules=modules, written=written, library=library, assets_dir=tmp_path,
+                     app_features={"crm": {"title": "Customer Relationship Management", "image": "images/crm.png",
+                                           "features": [["Lead scoring", "Rank leads automatically."]]}},
+                     settings={"day_rate": 500, "currency": "INR", "hosting": "odoo_sh", "licence_price": 100},
+                     subtitle="Proposal")
+    content = pr.build_documents(inputs)["proposal"]
+    text = _text(content)
+    document = Document(io.BytesIO(content))
+    assert "1. Company Profile" in text and "Annexure A: Requirement Compliance Matrix" in text
+    assert "Customer Relationship Management" in text and "Lead scoring" in text
+    assert "Journals" in text and "Bank sync" in text and "Import statements." in text
+    # CRM: library diagram; Accounting: drawn from its features; this project's architecture; the timeline of the
+    # milestone plan; the blueprint image. No integrations were named, so no integration diagram.
+    assert len(document.inline_shapes) == 5
+    assert "Indicative timeline" in text and "Integrations and the data exchanged" not in text
+    assert "Solution architecture for this project" in text
+    assert "Managed cloud." in text and "Your servers." not in text  # only the chosen hosting option
+    assert "Implementation line items" in text and "Team configuration" in text and "Milestone plan" in text
+    assert "15,000 INR" in text  # licence: 150 users x 100
+    assert "A configured Odoo system" in text and "Payment terms in the contract." in text
+    # The compliance matrix numbers rows; internal ids and page references stay out of the client's document.
+    headers = [[cell.text for cell in table.rows[0].cells] for table in document.tables]
+    assert ["#", "Requirement", "Response", "Odoo apps", "Remarks"] in headers
+    assert ["#", "Requirement", "Type", "What is built or integrated"] in headers
+    assert "R1" not in text and "Page 3" not in text
+    # Table of contents field, updated when Word opens the file; the internal notes come last.
+    assert 'TOC \\o "1-2"' in document.element.body.xml and "updateFields" in document.settings.element.xml
+    assert text.index("Internal review notes") > text.index("Annexure A")
+
+
+def test_project_plan_table_has_no_effort_column():
+    outline = {**pr.default_outline(), "sections": [{"number": "1", "title": "Plan", "blocks": ["project_plan"],
+                                                    "refs": [], "request_ids": [], "brief": ""}]}
+    document = Document(io.BytesIO(pr.build_documents(_inputs(outline))["proposal"]))
+    assert [cell.text for cell in document.tables[0].rows[0].cells] == ["Phase", "Start week", "Duration (weeks)"]
+
+
+def test_feature_lists_written_by_the_model_are_parsed_and_requested_per_missing_module():
+    assert pr.parse_features("1. Payslips :: Monthly payslips\nnot a feature line\n- Accruals - Leave accrual") == [
+        ["Payslips", "Monthly payslips"], ["Accruals", "Leave accrual"]]
+    outline = pr.company_outline(BLUEPRINT, pr.default_outline())
+    requests = pr.section_requests(outline, {"risks": "Standard risks."}, [
+        {"app": "payroll", "label": "Payroll", "topics": ["Payslips", "Salary structures"],
+         "requirements": ["Monthly payroll"]}])
+    feature = next(r for r in requests if r["block"] == "module_features")
+    assert feature["id"].endswith(":module_features:payroll")
+    assert "Payslips; Salary structures" in feature["brief"] and "Monthly payroll" in feature["brief"]
+    assert {r["block"] for r in requests} >= {"executive_summary", "challenges_outcomes", "assumptions_exclusions"}
+
+
+def test_chapters_without_content_of_their_own_are_left_out_and_numbers_close_up():
+    assert not pr.has_words("[ORG_27]") and not pr.has_words(" [ORG_1], [PERSON_2] ") and pr.has_words("Offer")
+    rfp = {"sections": [
+        {"number": "8", "title": "Complete Offer Document", "blocks": ["rfp_specific"], "refs": [],
+         "request_ids": ["REQ-114"], "brief": "Combine all above sections into one offer document"},
+        {"number": "", "title": "[ORG_27]", "blocks": ["rfp_specific"], "refs": [], "request_ids": ["REQ-117"],
+         "brief": "[ORG_27]"},
+        {"number": "9", "title": "Declaration", "blocks": ["rfp_specific"], "refs": [], "request_ids": ["REQ-120"],
+         "brief": "Signed declaration"},
+    ], "rules": pr._Rules().model_dump(), "notes": [], "rule_ids": []}
+    outline = pr.company_outline(BLUEPRINT, rfp)
+    titles = [section["title"] for section in outline["sections"]]
+    assert "[ORG_27]" not in titles and any("has no content of its own" in note for note in outline["notes"])
+    offer = titles.index("Complete Offer Document")
+    declaration = titles.index("Declaration")
+    written = {f"{offer}:rfp_specific": {"text": "NONE", "flags": []},
+               f"{declaration}:rfp_specific": {"text": "[To be provided: signed declaration]", "flags": []}}
+    assert pr.omitted_sections(outline, written) == {offer}
+    text = _text(pr.build_documents(_inputs(outline, written=written))["proposal"])
+    assert "Complete Offer Document" not in text.split("Internal review notes")[0]
+    assert f"{offer + 1}. Declaration" in text  # numbered as if the declined chapter were never there
+    notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written,
+                            library={}, settings={}, licence=None)
+    assert any("Complete Offer Document" in note and "REQ-114" in note and "left out" in note for note in notes)
+    # A chapter the RFP did not place is noted as added, unless it was then left out: never both.
+    outline["notes"].append("REQ-114 was not placed in the RFP's structure; it was added as its own section.")
+    notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written,
+                            library={}, settings={}, licence=None)
+    assert not any("REQ-114 was not placed" in note for note in notes)
+
+
+def test_feature_rows_are_unique_and_titles_tidy():
+    rows = pr.unique_features([["Electronic Signature", "Sign quotes"], ["Electronic signature", "Sign quotes online"],
+                               ["Quotations", "Templates"]])
+    assert rows == [["Electronic Signature", "Sign quotes online"], ["Quotations", "Templates"]]
+    assert pr.tidy_title("Customer Relationship Management ( CRM )") == "Customer Relationship Management (CRM)"
+    library = json.loads((pr.Path(__file__).resolve().parents[1] / "api/defaults/app_features.json").read_text("utf-8"))
+    for app, entry in library.items():
+        assert entry["title"] == pr.tidy_title(entry["title"]), app
+        assert len(pr.unique_features(entry["features"])) == len(entry["features"]), app
+
+
+def test_columns_are_wide_enough_for_their_longest_word():
+    from docx.shared import Inches
+
+    document = Document()
+    rows = [[n, "A long requirement sentence " * 6, "Standard", "Description", 10] for n in range(1, 12)]
+    pr._table(document, ["#", "Requirement", "Response", "Remarks", "Weeks"], rows)
+    widths = [cell.width for cell in document.tables[0].rows[1].cells]
+    assert widths[2] >= Inches(0.085) * len("Standard") + Inches(0.2) - 635  # Word stores twips
+    assert widths[3] >= Inches(0.085) * len("Description") + Inches(0.2) - 635
+    assert widths[1] == max(widths)  # the long text still gets the most room
+
+
+def test_terms_name_only_the_work_the_estimate_has_hours_for():
+    summary = {**_inputs(pr.default_outline()).summary, "by_activity": {"custom_development": 120, "integration": 0}}
+    text = _text(pr.build_documents(_inputs(pr.default_outline(), summary=summary))["proposal"])
+    assert "Our estimate includes 120 hours for custom development." in text
+    summary["by_activity"]["integration"] = 30
+    text = _text(pr.build_documents(_inputs(pr.default_outline(), summary=summary))["proposal"])
+    assert "Our estimate includes 150 hours for custom development and integrations." in text
+
+
+def test_clarification_topics_spelled_differently_stay_together():
+    summary = {**_inputs(pr.default_outline()).summary, "merged_questions": [
+        {"topic": "Users and access", "question": "Which roles?"},
+        {"topic": "Payroll", "question": "Which countries run payroll?"},
+        {"topic": "Users & Access", "question": "Which login method?"},
+    ]}
+    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline(), summary=summary))["proposal"]))
+    rows = [[cell.text for cell in row.cells] for table in document.tables for row in table.rows]
+    table = [row for row in rows if len(row) == 3 and row[0] in ("1", "2", "3") and "?" in row[2]]
+    assert [row[1] for row in table] == ["Users and access", "Users and access", "Payroll"]
+
+
+def test_documentation_names_label_the_modules():
+    items = [approved("r1", "standard", "Leads", apps=["crm"])]
+    modules = pr.modules_in_scope(items, None, {"crm": "sales"}, names={"crm": "CRM"})
+    assert modules[0]["label"] == "CRM" and pr.app_label("field_service") == "Field Service"
+    facts = pr.build_facts(items, [], None, [], in_scope=modules)
+    assert facts["odoo_apps"] == {"CRM": 1}
+
+
+def test_diagrams_are_drawn_from_the_projects_data():
+    from api import diagrams
+
+    with_systems = diagrams.architecture(groups=[("Sales & CRM", ["Sales", "CRM"]), ("Finance", ["Accounting"])],
+                                         hosting="Odoo.sh", edition="Odoo Enterprise", custom_count=3,
+                                         integrations=["SAP SuccessFactors", "Biometric devices"])
+    without = diagrams.architecture(groups=[("Finance", ["Accounting"])], hosting="Hosting to be confirmed",
+                                    edition="Odoo Community")
+    assert with_systems.startswith(b"\x89PNG") and without.startswith(b"\x89PNG") and with_systems != without
+    assert diagrams.module_overview("Payroll", ["Payslips", "Salary rules"]).startswith(b"\x89PNG")
+
+
+def test_external_systems_are_named_by_the_writer_and_restored_for_the_diagram():
+    outline = pr.company_outline(BLUEPRINT, pr.default_outline())
+    home = pr.diagram_home(outline)
+    assert home and outline["sections"][home[0]]["blocks"] == ["architecture"]
+    requests = pr.section_requests(outline, {}, (), ["Integrate with [ORG_2] for employee data"])
+    request = next(r for r in requests if r["block"] == "integration_systems")
+    assert request["id"] == f"{home[0]}:integration_systems" and "[ORG_2]" in request["brief"]
+    assert not any(r["block"] == "integration_systems" for r in pr.section_requests(outline, {}))
+    written = {request["id"]: {"text": "- [ORG_2] SuccessFactors :: employee master data\n2. Biometric devices.\n",
+                               "flags": []}}
+    assert pr.integration_names(outline, written) == ["[ORG_2] SuccessFactors", "Biometric devices"]
+    assert pr.integration_details(outline, written) == [("[ORG_2] SuccessFactors", "employee master data"),
+                                                       ("Biometric devices", "")]
+    modules = [{"app": "payroll", "label": "Payroll", "category": "hr", "hours": 5, "count": 1}]
+    inputs = _inputs(outline, written=written, modules=modules, replacements={"[ORG_2]": "SAP"})
+    text = _text(pr.build_documents(inputs)["proposal"])
+    assert "Integrations and the data exchanged" in text and "Solution architecture for this project" in text
+    assert pr.integration_names(outline, {request["id"]: {"text": "NONE", "flags": []}}) == []
+    notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written, library={},
+                            settings={}, licence=None)
+    assert any("named by AI" in note and "Biometric devices" in note for note in notes)
+    # In the RFP's own structure the diagram goes with the solution chapter.
+    rfp_outline = {**pr.default_outline()}
+    assert pr.diagram_home(rfp_outline)[1] == "solution_overview"
+
+
+def test_timeline_and_integration_diagrams_are_pngs():
+    from api import diagrams
+
+    chart = diagrams.timeline([("1. Analysis", 1, 2), ("2. Build", 3, 8), ("3. Go-live", 9, 9)], 9)
+    flow = diagrams.integration_flow([("SAP SuccessFactors", "employee master data"), ("Biometric devices", "")])
+    assert chart.startswith(b"\x89PNG") and flow.startswith(b"\x89PNG")
+
+
+def test_compliance_matrix_shows_list_elements_as_full_sentences():
+    item = {**approved("r1", "standard", "invoicing"), "source_text": "invoicing", "comparison_kind": "requirement"}
+    derived = {**approved("r2", "standard", "The solution must consolidate reports."), "source_text": "reporting",
+               "comparison_kind": "pain_point"}
+    statements = {"r1": "Automate repetitive tasks such as invoicing to reduce manual work.",
+                  "r2": "Difficulties such as reporting."}
+    assert pr.requirement_wording(item, statements) == statements["r1"]
+    assert pr.requirement_wording(derived, statements) == "The solution must consolidate reports."
+    outline = {**pr.default_outline(), "sections": [{"number": "1", "title": "Matrix", "refs": [],
+               "blocks": ["requirement_response"], "request_ids": [], "brief": ""}]}
+    text = _text(pr.build_documents(_inputs(outline, items=[item, derived], statements=statements))["proposal"])
+    assert statements["r1"] in text and "Difficulties such as reporting." not in text

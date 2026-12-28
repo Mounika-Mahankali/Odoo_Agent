@@ -1,0 +1,20 @@
+{
+ "title": "Implementation of Odoo ERP Solution",
+ "sections": [
+  {"title": "Company Profile and Capabilities", "blocks": ["company_profile"]},
+  {"title": "Executive Summary", "blocks": ["executive_summary"]},
+  {"title": "Client Success Stories", "blocks": ["references"]},
+  {"title": "Scope of Work", "blocks": ["challenges_outcomes", "module_scope", "customisations"]},
+  {"title": "Our Implementation Methodology", "blocks": ["implementation_approach"]},
+  {"title": "Technical Architecture & Deployment Options", "blocks": ["architecture"]},
+  {"title": "Risk Mitigation Plan", "blocks": ["risks"]},
+  {"title": "Governance, Program Organization & Collaboration Model", "blocks": ["team_governance"]},
+  {"title": "Security, Compliance & Data Protection", "blocks": ["data_protection"]},
+  {"title": "Estimation and Pricing", "blocks": ["commercials"]},
+  {"title": "Contact Details", "blocks": ["contact_details"]},
+  {"title": "Notes", "blocks": ["assumptions_exclusions"]},
+  {"title": "Annual Maintenance Support", "blocks": ["support"]},
+  {"title": "Requirement Compliance Matrix", "blocks": ["requirement_response"], "annex": true},
+  {"title": "Clarifications Requested", "blocks": ["clarifications"], "annex": true}
+ ]
+}

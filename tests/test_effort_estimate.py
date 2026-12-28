@@ -290,3 +290,42 @@ def test_question_merge_survives_a_failed_answer_and_changes_key():
                                       throttle=False)
     assert [row["question"] for row in merged] == [row["question"] for row in questions]
     assert ee.questions_key(questions) != ee.questions_key(questions[:3])
+
+
+def test_question_batches_get_one_set_of_topics_and_merge_across_batches(monkeypatch):
+    monkeypatch.setattr(ee, "QUESTION_BATCH_TOKENS", 60)
+    questions = [{"requirement_id": f"REQ-{n}", "question": text} for n, text in enumerate([
+        "Which user roles do you need in the new system?",
+        "How many payroll structures do you run each month?",
+        "Which login method should your users have?",
+        "Which countries run payroll for your employees?",
+    ])]
+    calls: list = []
+
+    def answer(message, call):
+        lines = message.splitlines()
+        if calls[-1]["messages"][0]["content"].startswith("The topics below"):
+            return {"topics": {line: ("Users and access" if "Users" in line or "Login" in line else "HR and payroll")
+                               for line in lines}}
+        rows = [line.split(". ", 1)[1] for line in lines]
+        if call <= 2:  # first pass: each batch names its own topics
+            return {"questions": [{"topic": ("Users" if "user" in text.casefold() else "Payroll Setup"),
+                                   "question": text, "sources": [n]} for n, text in enumerate(rows, 1)]}
+        # second pass: related questions arrive side by side and are merged
+        return {"questions": [{"topic": "ignored", "question": " / ".join(rows),
+                               "sources": list(range(1, len(rows) + 1))}]}
+
+    merged = ee.consolidate_questions(questions, api_key="x", model="m",
+                                      client=scripted_client(answer, calls), throttle=False)
+    topics = [row["topic"] for row in merged]
+    assert topics.count("Users and access") >= 1 and topics.count("HR and payroll") >= 1
+    assert topics == sorted(topics, key=topics.index)  # each topic in one block
+    assert "ignored" not in topics
+    assert sum(row["merged_from"] for row in merged) == len(questions)
+
+
+def test_topics_differing_in_spelling_are_one_topic():
+    rows = ee.group_by_topic([{"topic": "Users & Access", "question": "a"}, {"topic": "Payroll", "question": "b"},
+                              {"topic": "users and access", "question": "c"}])
+    assert [(row["topic"], row["question"]) for row in rows] == [
+        ("Users & Access", "a"), ("Users & Access", "c"), ("Payroll", "b")]
