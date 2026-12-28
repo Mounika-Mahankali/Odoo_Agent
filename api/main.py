@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 from api import (
-    effort_estimate, embeddings, extraction, odoo_catalog, odoo_classify, odoo_search, pdf_template, proposal,
+    effort_estimate, embeddings, extraction, llm, odoo_catalog, odoo_classify, odoo_search, pdf_template, proposal,
     requirements_extraction, storage,
 )
 
@@ -119,7 +120,10 @@ def health() -> dict[str, str | bool]:
         return {
             "status": "healthy",
             "database": "connected",
-            "groq_configured": bool(os.environ.get("GROQ_API_KEY")),
+            "groq_configured": bool(llm.api_key()),
+            "llm_provider": llm.provider_label(),
+            "llm_key_name": llm.key_name(),
+            "llm_model": llm.model_name(),
         }
     except psycopg.Error as error:
         raise HTTPException(status_code=503, detail="PostgreSQL is unavailable") from error
@@ -411,6 +415,8 @@ class ClassificationReview(BaseModel):
     fit: FitCategory
     status: ReviewStatus
     note: str = Field(default="", max_length=4_000)
+    # Odoo app identifiers the consultant chose (None: keep the classifier's).
+    apps: list[str] | None = Field(default=None, max_length=20)
 
 
 def _search_key(item: dict, countries: list[str]) -> str:
@@ -428,12 +434,22 @@ def _ensure_no_other_job(document_id: str, kind: str) -> None:
             raise HTTPException(status_code=409, detail=f"Wait for the running {JOB_NAMES[other]} job to finish.")
 
 
+def _not_configured() -> str:
+    return f"{llm.provider_label()} is not configured. Add {llm.key_name()} to .env."
+
+
 def _job_error_message(error: Exception, activity: str = "searching") -> str:
     if isinstance(error, OpenAIError):
         status = getattr(error, "status_code", None)
         if status == 429:
-            return f"Groq rate limit or daily quota reached while {activity}. Wait, then start it again; finished items are kept."
-        return f"Groq request failed while {activity} (HTTP {status or 'unknown'})."
+            return (f"{llm.provider_label()} rate limit or quota reached while {activity}. Wait, then start it "
+                    "again; finished items are kept.")
+        if status in {401, 403}:
+            return f"{llm.provider_label()} rejected the API key while {activity}. Check {llm.key_name()} in .env."
+        if status == 404:
+            return (f"{llm.provider_label()} did not recognise the model {llm.model_name()}. Check "
+                    f"{llm.model_variable()} in .env.")
+        return f"{llm.provider_label()} request failed while {activity} (HTTP {status or 'unknown'})."
     if isinstance(error, (odoo_search.RerankProviderError, odoo_search.SearchConfigurationError,
                           embeddings.EmbeddingConfigurationError, embeddings.EmbeddingProviderError)):
         return str(error)[:500]
@@ -468,18 +484,18 @@ def run_odoo_search_job(job_id: str, document_id: str, all_items: bool = False) 
             else:
                 pending.append(item)
         reused = len(rewrites)
-        api_key = os.environ.get("GROQ_API_KEY")
+        api_key = llm.api_key()
         if pending and api_key:
             storage.update_job(job_id, message=f"Rewriting {len(pending)} requirement(s) into Odoo terminology")
             fresh = odoo_search.rewrite_queries(
                 pending, odoo_catalog.app_catalog(),
-                api_key=api_key, model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+                api_key=api_key, model=llm.model_name(),
             )
             for item in pending:
                 if item["id"] in fresh:
                     rewrites[item["id"]] = {"key": odoo_search.rewrite_key(item), **fresh[item["id"]]}
         elif pending:
-            notes.append("GROQ_API_KEY is not set, so requirements were searched with their own wording only.")
+            notes.append(f"{llm.key_name()} is not set, so requirements were searched with their own wording only.")
         if not odoo_search.rerank_available():
             notes.append("Reranking is off (COHERE_API_KEY missing or ODOO_RERANK_PROVIDER=none).")
 
@@ -513,13 +529,14 @@ def run_odoo_search_job(job_id: str, document_id: str, all_items: bool = False) 
 
 def _fallback_notes(models: list[str | None]) -> list[str]:
     """Say when a fallback model answered because the main model's daily allowance ran out."""
-    primary = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+    primary = llm.model_name()
     counts: dict[str, int] = {}
     for model in models:
         if model and model != primary:
             counts[model] = counts.get(model, 0) + 1
     return [
-        f"{count} item(s) were answered by {model} because the daily Groq allowance for {primary} ran out. "
+        f"{count} item(s) were answered by {model} because the daily {llm.provider_label()} allowance for "
+        f"{primary} ran out. "
         "Review them with extra care, or run again with \u201call\u201d ticked once the main model is available."
         for model, count in counts.items()
     ]
@@ -556,8 +573,8 @@ def run_classify_job(job_id: str, document_id: str, all_items: bool = False) -> 
 
         results = odoo_classify.classify_items(
             items,
-            api_key=os.environ["GROQ_API_KEY"],
-            model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            api_key=llm.api_key(),
+            model=llm.model_name(),
             version=odoo_catalog.docs_version(),
             valid_apps={str(entry["app"]) for entry in odoo_catalog.app_catalog()},
             on_batch=save_batch,
@@ -583,8 +600,8 @@ def classify_comparison_items(
     """Start (or return the running) classification job. `all=true` redoes unchanged items too."""
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    if not os.environ.get("GROQ_API_KEY"):
-        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured())
     searched = [item for item in storage.list_comparison_items(document_id) if item.get("search_key")]
     if not searched:
         raise HTTPException(status_code=422, detail="Search the Odoo documentation first.")
@@ -608,15 +625,31 @@ def review_classifications(document_id: str, reviews: list[ClassificationReview]
     unclassified = [review.id for review in reviews if not by_id[review.id].get("classification")]
     if unclassified:
         raise HTTPException(status_code=422, detail="Classify these items before reviewing them.")
+    known = set(_app_sections()) | set(_app_names()) | set(_app_options())
     updated = []
     for review in reviews:
         item = by_id[review.id]
+        model_apps = list(item["classification"].get("apps") or [])
+        apps = None
+        if review.apps is not None:
+            apps = list(dict.fromkeys(
+                re.sub(r"[\s-]+", "_", app.strip().lower()) for app in review.apps if app.strip()))
+            unknown_apps = [app for app in apps if known and app not in known and app not in model_apps]
+            if unknown_apps:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{item.get('requirement_id') or 'A row'}: unknown Odoo app(s) {', '.join(unknown_apps)}. "
+                           "Use the documentation's app identifiers, for example quality, maintenance, "
+                           "field_service, accounting.")
+            if apps == model_apps:
+                apps = None
         item["classification_review"] = {
             "status": review.status,
             "fit": review.fit,
             "note": review.note.strip(),
             "overridden": review.fit != item["classification"]["fit"],
             "reviewed_at": datetime.now(timezone.utc).isoformat(),
+            **({"apps": apps} if apps is not None else {}),
         }
         item["fit_status"] = review.fit
         updated.append(item)
@@ -706,8 +739,8 @@ def run_estimate_job(job_id: str, document_id: str, all_items: bool = False, par
             and (all_items or (item.get("estimate") or {}).get("key") != effort_estimate.estimate_key(item))
         ]
         context = _context_lines(document_id)
-        api_key = os.environ["GROQ_API_KEY"]
-        model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+        api_key = llm.api_key()
+        model = llm.model_name()
         version = odoo_catalog.docs_version()
         storage.update_job(job_id, total=len(items) + 2, message=f"Estimating {len(items)} item(s)")
         references = {
@@ -801,8 +834,8 @@ def estimate_comparison_items(
         raise HTTPException(status_code=400, detail=f"part must be one of {', '.join(ESTIMATE_PARTS)}.")
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    if not os.environ.get("GROQ_API_KEY"):
-        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured())
     eligible = [
         item for item in storage.list_comparison_items(document_id)
         if effort_estimate.item_fit(item) in effort_estimate.ESTIMABLE_FITS
@@ -846,7 +879,7 @@ def review_estimates(document_id: str, reviews: list[EstimateReview]) -> dict[st
             storage.save_effort_history({
                 "id": item["id"], "rfp_id": document_id,
                 "requirement_text": odoo_search.requirement_query(item), "fit": estimate["fit"],
-                "apps": (item.get("classification") or {}).get("apps") or [], "tasks": estimate["tasks"],
+                "apps": effort_estimate.item_apps(item), "tasks": estimate["tasks"],
                 "model_hours": estimate["expected_hours"],
                 "approved_hours": review.hours if review.hours is not None else estimate["expected_hours"],
                 "note": review.note.strip(),
@@ -1001,8 +1034,8 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
         library = storage.get_library()
         settings = _proposal_settings(record, requirements, replacements)
         state = record.get("proposal_state") or {}
-        api_key = os.environ["GROQ_API_KEY"]
-        model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+        api_key = llm.api_key()
+        model = llm.model_name()
         version = odoo_catalog.docs_version()
 
         inputs = proposal.outline_inputs(requirements)
@@ -1041,7 +1074,7 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
             module["topics"] = topics.get(module["app"], [])
             module["requirements"] = [
                 item["comparison_text"] for item in items
-                if effort_estimate.item_fit(item) and module["app"] in ((item.get("classification") or {}).get("apps") or [])
+                if effort_estimate.item_fit(item) and module["app"] in effort_estimate.item_apps(item)
             ][:12]
         # Requirements that connect Odoo to other systems: their systems are named for the architecture diagram.
         integrations = [
@@ -1056,7 +1089,7 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
         for request in requests:
             request_key = proposal.writing_key(request, facts_text)
             old = previous.get(request["id"])
-            if old and old.get("key") == request_key and not rewrite:
+            if old and old.get("key") == request_key and (old.get("text") or "").strip() and not rewrite:
                 written[request["id"]] = old
             else:
                 pending.append({**request, "key": request_key})
@@ -1134,8 +1167,8 @@ def draft_proposal(document_id: str, background_tasks: BackgroundTasks, rewrite:
     """Start (or return the running) proposal job. `rewrite=true` rewrites every AI section."""
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
-    if not os.environ.get("GROQ_API_KEY"):
-        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to .env.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured())
     items = storage.list_comparison_items(document_id)
     if not any(effort_estimate.item_fit(item) for item in items):
         raise HTTPException(status_code=422, detail="Approve at least one classification before drafting the proposal.")
@@ -1167,10 +1200,21 @@ def read_proposal(document_id: str) -> dict[str, object]:
         "generated_at": state.get("generated_at"),
         "template": _template()[1],
         "modules": state.get("modules") or [],
+        "derived_modules": _derived_modules(document_id, record),
         "app_options": _app_options(),
         # Masked names and contacts with their originals: shown locally to fill the client name and contact.
         "client_details": proposal.client_details(requirements, replacements),
     }
+
+
+def _derived_modules(document_id: str, record: dict) -> list[str]:
+    """The modules the approved rows give, before any choice in the proposal settings."""
+    items = [item for item in storage.list_comparison_items(document_id) if not effort_estimate.is_excluded(item)]
+    try:
+        summary = _estimate_summary(record, items)
+    except Exception:  # the list is a starting point for the settings; never block the page on it
+        summary = None
+    return [module["app"] for module in proposal.modules_in_scope(items, summary, _app_sections())]
 
 
 def _app_options() -> list[str]:
@@ -1279,7 +1323,7 @@ def get_search_settings(document_id: str) -> dict[str, object]:
         "available": available,
         "apps_in_catalog": len(odoo_catalog.app_catalog()),
         "rerank_enabled": odoo_search.rerank_available(),
-        "rewrite_enabled": bool(os.environ.get("GROQ_API_KEY")),
+        "rewrite_enabled": bool(llm.api_key()),
         **_index_status(),
     }
 
@@ -1389,11 +1433,11 @@ def extract_requirements(
     if existing and not request.replace_existing:
         return {"created": False, "items": existing}
 
-    api_key = os.environ.get("GROQ_API_KEY")
+    api_key = llm.api_key()
     if not api_key:
         raise HTTPException(
             status_code=503,
-            detail="Groq is not configured. Add GROQ_API_KEY to the local .env file and recreate the API container.",
+            detail=_not_configured() + " Then recreate the API container.",
         )
 
     redaction = redact_document(record, request.keep_terms)
@@ -1404,7 +1448,7 @@ def extract_requirements(
         candidates, unverified = requirements_extraction.extract_requirement_candidates(
             redacted_blocks,
             api_key=api_key,
-            model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            model=llm.model_name(),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -1412,17 +1456,19 @@ def extract_requirements(
         status = getattr(error, "status_code", None)
         provider_code = getattr(error, "code", None)
         # Log provider diagnostics only; never log request headers, the API key, or RFP content.
-        logger.warning("Groq extraction request failed: status=%s code=%s", status, provider_code)
+        name = llm.provider_label()
+        logger.warning("%s extraction request failed: status=%s code=%s", name, status, provider_code)
         if status in {401, 403}:
-            detail = "Groq rejected the API key. Check GROQ_API_KEY in .env and recreate the API container."
+            detail = f"{name} rejected the API key. Check {llm.key_name()} in .env and recreate the API container."
         elif status == 404:
-            detail = "Groq did not recognize this model. Check GROQ_MODEL in .env."
+            detail = f"{name} did not recognize the model {llm.model_name()}. Check {llm.model_variable()} in .env."
         elif status == 429:
-            detail = "Groq rate limit or free-tier quota reached. Wait for the limit to reset, then retry."
+            detail = f"{name} rate limit or quota reached. Wait for the limit to reset, then retry."
         elif status in {400, 413}:
-            detail = "Groq rejected the request. The RFP may exceed its current token limit or the model may not accept the output schema."
+            detail = (f"{name} rejected the request. The RFP may exceed its current token limit or the model may "
+                      "not accept the output schema.")
         else:
-            detail = f"Groq request failed (HTTP {status or 'unknown'}). Check Groq service status and API configuration."
+            detail = f"{name} request failed (HTTP {status or 'unknown'}). Check its service status and API configuration."
         raise HTTPException(status_code=502, detail=detail) from error
     except OSError as error:
         raise HTTPException(status_code=503, detail="The local redaction model is unavailable.") from error
@@ -1432,7 +1478,7 @@ def extract_requirements(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"Groq returned {len(unverified)} candidate(s), but none could be verified against "
+                    f"{llm.provider_label()} returned {len(unverified)} candidate(s), but none could be verified against "
                     "the RFP wording. Check the redacted preview and try again."
                 ),
             )
@@ -1463,7 +1509,7 @@ def extract_requirements(
     try:
         storage.insert_requirements(
             document_id,
-            os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            llm.model_name(),
             records,
             redaction_map=redaction.replacements,
             unverified_passages=unverified,

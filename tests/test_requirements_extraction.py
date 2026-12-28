@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from api import llm
 from api import requirements_extraction as rx
 
 
@@ -123,7 +124,8 @@ class FakeCompletions:
 
 def run_extraction(monkeypatch, blocks, responses, chunk_chars="2800"):
     completions = FakeCompletions(responses)
-    monkeypatch.setattr(rx, "OpenAI", lambda **_kwargs: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    monkeypatch.setattr(llm, "OpenAI", lambda **_kwargs: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
     monkeypatch.setenv("GROQ_BATCH_DELAY_SECONDS", "0")
     monkeypatch.setenv("RFP_EXTRACTION_CHUNK_CHARS", chunk_chars)
     candidates, unverified = rx.extract_requirement_candidates(blocks, api_key="test", model="test")
@@ -235,3 +237,29 @@ def test_items_split_from_one_listing_sentence_get_that_sentence_back():
     assert list_statements(rows) == {}
     # A single item, or text that is more than a list element, is left alone.
     assert list_statements(items[:1]) == {}
+
+
+def test_openai_provider_uses_its_own_key_model_and_address(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_BATCH_DELAY_SECONDS", raising=False)
+    assert (llm.provider_label(), llm.api_key(), llm.model_name(), llm.batch_delay()) == ("OpenAI", "sk-test", "gpt-5.4-mini", 0)
+    built = {}
+
+    def fake_openai(**kwargs):
+        built.update(kwargs)
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **k: k)))
+
+    monkeypatch.setattr(llm, "OpenAI", fake_openai)
+    client = llm.llm_client("sk-test")
+    assert built["base_url"] is None  # the SDK's default OpenAI address
+    sent = client.chat.completions.create(model="gpt-5.4-mini", response_format={"type": "json_object"},
+                                          messages=[{"role": "system", "content": "List items."},
+                                                    {"role": "user", "content": "text"}])
+    assert sent["messages"][0]["content"].endswith("Answer in JSON.")  # OpenAI's JSON mode needs the word
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    assert llm.provider_label() == "Groq" and llm.key_name() == "GROQ_API_KEY"
+    monkeypatch.setenv("LLM_PROVIDER", "claude")
+    with pytest.raises(ValueError):
+        llm.provider()

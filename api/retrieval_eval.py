@@ -20,11 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 from pathlib import Path
 
-from api import odoo_catalog, odoo_search
+from api import llm, odoo_catalog, odoo_search
 
 
 VARIANTS = {
@@ -93,7 +92,7 @@ def main() -> None:
     if missing and any(VARIANTS[name]["rewrite"] for name in variants):
         rewrites.update(odoo_search.rewrite_queries(
             missing, odoo_catalog.app_catalog(),
-            api_key=os.environ["GROQ_API_KEY"], model=os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"),
+            api_key=llm.api_key(), model=llm.model_name(),
         ))
         if args.rewrite_cache:
             args.rewrite_cache.write_text(json.dumps(rewrites, indent=1, ensure_ascii=False), encoding="utf-8")

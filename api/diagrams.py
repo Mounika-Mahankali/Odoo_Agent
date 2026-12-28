@@ -32,7 +32,10 @@ def _font(bold: bool) -> str:
 
 
 _PUNCTUATION = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"',
-                              "\u201d": '"', "\u2022": "\u00b7", "\u2026": "...", "\u00a0": " "})
+                              "\u201d": '"', "\u2022": "\u00b7", "\u2026": "...", "\u00a0": " ",
+                              # Non-breaking and other hyphens the model writes ("Real\u2011time"), narrow spaces.
+                              "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2212": "-", "\u202f": " ",
+                              "\u2007": " "})
 
 
 def clean(text: str) -> str:
@@ -40,8 +43,17 @@ def clean(text: str) -> str:
     anything else outside Latin-1 is dropped instead of printing as "?"."""
     import unicodedata
 
-    text = unicodedata.normalize("NFKC", str(text)).translate(_PUNCTUATION)
+    text = unicodedata.normalize("NFKC", str(text).translate(_PUNCTUATION)).translate(_PUNCTUATION)
     return "".join(ch for ch in text if ord(ch) < 256 or ch == "\n")
+
+
+def custom_label(custom_count: int, integration_count: int = 0) -> str:
+    parts = []
+    if custom_count:
+        parts.append(f"{custom_count} custom development{'s' if custom_count != 1 else ''}")
+    if integration_count:
+        parts.append(f"{integration_count} integration{'s' if integration_count != 1 else ''}")
+    return " and ".join(parts)
 
 
 def text_height(text: str, width: float, size: float, bold: bool = False) -> float:
@@ -82,7 +94,7 @@ def _png(page) -> bytes:
 
 
 def architecture(*, groups: Sequence[tuple[str, Sequence[str]]], hosting: str, edition: str,
-                 custom_count: int = 0, integrations: Sequence[str] = ()) -> bytes:
+                 custom_count: int = 0, integrations: Sequence[str] = (), integration_count: int = 0) -> bytes:
     """Solution architecture of this project. `groups` are (business area, module names)."""
     margin, gap = 20, 14
     systems = [name for name in dict.fromkeys(integrations) if name][:8]
@@ -99,7 +111,7 @@ def architecture(*, groups: Sequence[tuple[str, Sequence[str]]], hosting: str, e
     rows = [groups[index:index + columns] for index in range(0, len(groups), columns)] or [[]]
     row_heights = [max((group_height(modules) for _area, modules in row), default=40) for row in rows]
     users_h, header_h, custom_h, db_h, link = 54, 40, 46, 54, 44
-    container_h = header_h + sum(row_heights) + gap * (len(rows) - 1) + (custom_h + gap if custom_count else 0) + gap
+    container_h = header_h + sum(row_heights) + gap * (len(rows) - 1) + (custom_h + gap if custom_count or integration_count else 0) + gap
     systems_h = 30 + len(systems) * 46
     container_top = margin + users_h + link
     height = max(container_top + container_h + link + db_h, container_top + systems_h) + margin
@@ -130,11 +142,11 @@ def architecture(*, groups: Sequence[tuple[str, Sequence[str]]], hosting: str, e
                            color=BRAND_LIGHT, width=1)
             _text(page, pymupdf.Rect(box.x0 + 6, box.y0 + 34, box.x1 - 6, box.y1 - 6), "\n".join(modules), 10)
         y += row_h + gap
-    if custom_count:
+    if custom_count or integration_count:
         custom = pymupdf.Rect(container.x0 + gap, y, container.x1 - gap, y + custom_h)
         _box(page, custom, ORANGE_LIGHT, ORANGE, radius=0.2)
         _text(page, custom + (10, 4, -10, -4),
-              f"Custom modules  \u00b7  {custom_count} customisation(s) and integration connector(s) for this project",
+              "Custom modules  \u00b7  " + custom_label(custom_count, integration_count) + " for this project",
               11, True, ORANGE)
 
     database = pymupdf.Rect(centre - main_w * 0.32, container.y1 + link, centre + main_w * 0.32,

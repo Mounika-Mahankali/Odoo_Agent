@@ -333,7 +333,7 @@ def test_client_facing_wording():
     assert pr._remark(unreviewed) == pr.TO_CONFIRM_REMARK
     reviewed = approved("r8", "standard", "GL")
     reviewed["classification"]["rationale"] = "The supplied passages describe journals."
-    assert pr._remark(reviewed) == "the Odoo documentation describe journals."
+    assert pr._remark(reviewed) == "The Odoo documentation describes journals."
 
     items = [approved("r1", "standard", "GL for [ORG_1]"),
              {**approved("r2", "custom", "X", apps=["field_service"]), "classification_review": {}}]
@@ -558,7 +558,7 @@ def test_company_draft_has_modules_with_features_and_images_and_no_internal_ids(
     # The compliance matrix numbers rows; internal ids and page references stay out of the client's document.
     headers = [[cell.text for cell in table.rows[0].cells] for table in document.tables]
     assert ["#", "Requirement", "Response", "Odoo apps", "Remarks"] in headers
-    assert ["#", "Requirement", "Type", "What is built or integrated"] in headers
+    assert ["#", "Requirement", "Type", "Gap in standard Odoo"] in headers
     assert "R1" not in text and "Page 3" not in text
     # Table of contents field, updated when Word opens the file; the internal notes come last.
     assert 'TOC \\o "1-2"' in document.element.body.xml and "updateFields" in document.settings.element.xml
@@ -726,3 +726,243 @@ def test_compliance_matrix_shows_list_elements_as_full_sentences():
                "blocks": ["requirement_response"], "request_ids": [], "brief": ""}]}
     text = _text(pr.build_documents(_inputs(outline, items=[item, derived], statements=statements))["proposal"])
     assert statements["r1"] in text and "Difficulties such as reporting." not in text
+
+
+def test_non_breaking_hyphens_print_as_plain_hyphens():
+    from api import diagrams
+
+    assert diagrams.clean("Real\u2011time, two\u2011factor") == "Real-time, two-factor"
+    written = {"0:executive_summary": {"text": "Real\u2011time dashboards", "flags": []}}
+    text = _text(pr.build_documents(_inputs(pr.default_outline(), written=written))["proposal"])
+    assert "Real-time dashboards" in text and "\u2011" not in text
+    assert diagrams.custom_label(3) == "3 custom developments"
+    assert diagrams.custom_label(1, 2) == "1 custom development and 2 integrations"
+
+
+def test_repeated_requirements_appear_once_and_are_noted():
+    items = [approved("r1", "standard", "Vendor evaluation process"),
+             approved("r2", "standard", "Vendor evaluation process."),
+             approved("r3", "standard", "Goods receipt")]
+    items[0]["classification_review"] = {"status": "pending_review"}
+    unique = pr.unique_items(items)
+    assert [item["requirement_id"] for item in unique] == ["R2", "R3"]
+    assert pr.duplicate_requirements(items) == [["R1", "R2"]]
+    notes = pr.review_notes(outline=pr.default_outline(), items=items, requirements=[], summary=None, written={},
+                            library={}, settings={}, licence=None)
+    assert any(note.startswith("R1, R2 have the same wording") for note in notes)
+
+
+def test_rationales_never_mention_the_provided_documentation():
+    assert pr.client_wording("The provided documentation does not mention it.") == \
+        "The Odoo documentation does not mention it."
+    assert pr.client_wording("as the documentation describes") == "as the Odoo documentation describes"
+
+
+def test_open_requirements_are_facts_so_the_text_does_not_solve_them():
+    items = [approved("r1", "standard", "General ledger"),
+             {"requirement_id": "r2", "comparison_text": "Link employee master data with SuccessFactors",
+              "classification": {}, "module": "HR"}]
+    facts = pr.build_facts(items, [], None, [])
+    assert facts["open_points"] == ["Link employee master data with SuccessFactors"]
+
+
+def test_milestones_mention_integrations_only_when_there_are_some():
+    summary = {"hours_per_day": 8, "by_activity": {"configuration": 80, "custom_development": 40}}
+    plan = pr.phase_plan(summary, 2)
+    modules = [{"app": "crm", "label": "CRM", "category": "sales", "hours": 10}]
+    scope = " ".join(row["scope"] for row in pr.milestone_plan(plan, modules, ["crm"], integrations=False))
+    assert "custom developments" in scope and "integrations" not in scope
+
+
+def test_markers_written_loosely_still_split_sections():
+    sections, _ = pr.parse_written("**=== SECTION 1: Risks ===**\nFirst\n=== Section 2 ===\nSecond")
+    assert sections == {1: "First", 2: "Second"}
+
+
+def test_a_skipped_section_is_asked_for_once_more():
+    requests = [{"id": f"{n}:{block}", "title": block, "block": block, "guidance": "short", "brief": ""}
+                for n, block in ((0, "executive_summary"), (1, "risks"))]
+    answers = ["=== SECTION 1 ===\nSummary\n=== USERS ===\nnone", "=== SECTION 1 ===\n- Data quality risk"]
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        content = answers[min(len(calls), len(answers)) - 1]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    written, _ = pr.write_sections(requests, "", [], api_key="x", model="m", version="20.0", client=client,
+                                   throttle=False)
+    assert len(calls) == 2 and "Section 1: risks" in calls[1]["messages"][1]["content"]
+    assert written["0:executive_summary"]["text"] == "Summary"
+    assert written["1:risks"] == {"text": "- Data quality risk", "flags": []}
+
+    # Skipped twice: one retry only, and the section is flagged.
+    calls.clear()
+    answers[1] = ""
+    written, _ = pr.write_sections(requests, "", [], api_key="x", model="m", version="20.0", client=client,
+                                   throttle=False)
+    assert len(calls) == 2 and written["1:risks"]["flags"] == ["the model returned no text for this section"]
+
+
+def test_indented_bullets_become_sub_items():
+    written = {"0:executive_summary": {
+        "text": "- Custom development for:\n  - Warranty capture\n  - Cost elements\n- Phased plan", "flags": []}}
+    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline(), written=written))["proposal"]))
+    styles = {p.text: p.style.name for p in document.paragraphs
+              if p.text in ("Custom development for:", "Warranty capture", "Cost elements", "Phased plan")}
+    assert styles["Custom development for:"] == styles["Phased plan"] == "List Bullet"
+    assert styles["Warranty capture"] == styles["Cost elements"] == "List Bullet 2"
+
+
+def test_ai_text_naming_a_to_be_confirmed_system_is_flagged():
+    items = [approved("r1", "standard", "GDPR compliant access control"),
+             {**approved("r2", "custom", "Link the employee master in Success Factors (SFS) with the ERP"),
+              "classification_review": {"status": "pending_review"}}]
+    written = {"0:executive_summary": {"text": "Unified employee data between SuccessFactors and Odoo, GDPR ready.",
+                                       "flags": []},
+               "1:risks": {"text": "- Data migration risk", "flags": []}}
+    assert pr.open_point_mentions(items, written) == [("0:executive_summary", "Success Factors", ["R2"])]
+    notes = "\n".join(pr.review_notes(outline=pr.default_outline(), items=items, requirements=[], summary=None,
+                                      written=written, library={}, settings={}, licence=None))
+    assert "Section executive summary mentions \u201cSuccess Factors\u201d" in notes and "(R2)" in notes
+    assert "GDPR" not in pr.open_point_terms(items)
+    # Saying it is confirmed in analysis is the right handling: no note.
+    handled = {"0:executive_summary": {"text": "- The SuccessFactors link will be confirmed with the client during "
+                                               "analysis.", "flags": []}}
+    assert pr.open_point_mentions(items, handled) == []
+
+
+def test_client_wording_keeps_capital_and_verb_after_replacing_passages():
+    assert pr.client_wording("The passages describe vendor bills but do not mention ratings.") == \
+        "The Odoo documentation describes vendor bills but does not mention ratings."
+    assert pr.client_wording("the provided passages do not show a budget import.") == \
+        "The Odoo documentation does not show a budget import."
+
+
+def test_summary_counts_repeated_wordings_once():
+    same = "Vendor evaluation with standard parameters"
+    items = [approved("r1", "standard", "General ledger"), approved("r2", "standard", same),
+             approved("r3", "standard", same)]
+    facts = pr.build_facts(items, [], None, [])
+    assert sum(facts["requirements_by_fit"].values()) == 2
+
+
+def test_licence_price_without_users_is_noted():
+    def notes(settings, licence=None):
+        return "\n".join(pr.review_notes(outline=pr.default_outline(), items=[], requirements=[], summary=None,
+                                         written={}, library={}, settings=settings, licence=licence))
+
+    assert "number of licence users is not" in notes({"licence_price": 100})
+    assert "number of licence users is not" not in notes({"licence_price": 100, "licence_users": 40})
+    assert "number of licence users is not" not in notes({"licence_price": 100}, {"count": 40, "quote": "40 users"})
+
+
+def test_a_retried_section_answered_without_its_marker_is_kept():
+    requests = [{"id": f"{n}:{block}", "title": block, "block": block, "guidance": "short", "brief": ""}
+                for n, block in ((0, "executive_summary"), (1, "rfp_specific"))]
+    answers = ["=== SECTION 1 ===\nSummary\n=== USERS ===\nnone", "NONE"]
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        content = answers[len(calls) - 1]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    written, _ = pr.write_sections(requests, "", [], api_key="x", model="m", version="20.0", client=client,
+                                   throttle=False)
+    assert pr.declined(written["1:rfp_specific"])
+    # With several sections asked for, an answer without markers is not guessed at.
+    assert pr.parse_written("Some text")[0] == {} and pr.parse_written("Some text", single=True)[0] == {1: "Some text"}
+
+
+def test_an_empty_rfp_chapter_names_the_chapter_not_the_internal_block():
+    outline = pr.default_outline()
+    outline["sections"].append({"number": "", "title": "Offer document of the supplier", "blocks": ["rfp_specific"],
+                                "refs": [], "request_ids": [], "brief": ""})
+    text = _text(pr.build_documents(_inputs(outline))["proposal"])
+    assert "[To be provided: what the RFP asks for under \u201cOffer document of the supplier\u201d]" in text
+    assert "no other block covers" not in text
+
+
+def test_review_notes_start_a_page_without_an_empty_break_paragraph():
+    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline()))["proposal"]))
+    paragraphs = document.paragraphs
+    index = next(i for i, p in enumerate(paragraphs) if p.text.startswith("Internal review notes"))
+    assert paragraphs[index].paragraph_format.page_break_before
+    assert 'w:br w:type="page"' not in paragraphs[index - 1]._p.xml
+
+
+def test_remark_verbs_agree_with_the_odoo_documentation():
+    def remark(rationale):
+        item = approved("r1", "standard", "X")
+        item["classification"]["rationale"] = rationale
+        return pr._remark(item)
+
+    assert remark("The passages describe vendor bills but do not mention approvals.") == \
+        "The Odoo documentation describes vendor bills but does not mention approvals."
+    assert remark("The passages only demonstrate fleet costs; they do not cover tyres.") == \
+        "The Odoo documentation only demonstrates fleet costs; it does not cover tyres."
+    assert remark("The passages do not describe tyres.") == "The Odoo documentation does not describe tyres."
+    overridden = approved("r2", "standard", "2FA")
+    overridden["classification"]["fit"] = "custom"
+    overridden["classification_review"]["note"] = "Odoo has built-in two-factor authentication for users"
+    assert pr._remark(overridden) == "Odoo has built-in two-factor authentication for users."
+
+
+def test_an_exclusion_of_what_a_custom_item_builds_is_noted():
+    items = [approved("r1", "partial", "GDPR compliance",
+                      gaps=["No explicit GDPR mechanisms for data-subject rights, data erasure, or anonymisation"])]
+    written = {"5:assumptions_exclusions": {"text": (
+        "### Assumptions\n- The client provides data.\n\n### Exclusions\n"
+        "- Any custom GDPR mechanism for data erasure, anonymisation, or data-subject-rights handling is excluded.\n"
+        "- Hardware is excluded.\n"
+        "- GDPR mechanisms for data erasure and anonymisation beyond those listed in this proposal are excluded."),
+        "flags": []}}
+    found = pr.excluded_builds(items, written)
+    assert [requirement for _, requirement in found] == ["R1"] and found[0][0].startswith("Any custom GDPR")
+    notes = "\n".join(pr.review_notes(outline=pr.default_outline(), items=items, requirements=[], summary=None,
+                                      written=written, library={}, settings={}, licence=None))
+    assert "seems to rule out what R1 builds" in notes
+
+
+def test_a_note_on_an_approved_row_replaces_the_remark_even_when_the_fit_is_kept():
+    item = approved("r1", "standard", "Cost centres")
+    item["classification"]["rationale"] = "The controlling overview is provided by accounting reports."
+    item["classification_review"]["note"] = "Cost centres are tracked with analytic accounts and analytic plans"
+    assert pr._remark(item) == "Cost centres are tracked with analytic accounts and analytic plans."
+    changed = approved("r2", "standard", "Vendor master")
+    changed["classification"]["fit"] = "needs_review"
+    assert pr._remark(changed) == pr.PLACEHOLDER.format("reason for this response")
+    pending = {**approved("r3", "standard", "X"), "classification_review": {"status": "pending_review", "note": "x"}}
+    assert pr._remark(pending) == pr.TO_CONFIRM_REMARK
+
+
+def test_apps_set_in_the_review_replace_the_classifier_apps():
+    item = approved("r1", "standard", "Quality management, equipment maintenance", apps=["inventory"])
+    item["classification_review"]["apps"] = ["quality", "maintenance"]
+    assert pr.item_apps(item) == ["quality", "maintenance"]
+    assert sorted(m["app"] for m in pr.modules_in_scope([item], None, {})) == ["maintenance", "quality"]
+    facts = pr.build_facts([item], [], None, [], "20.0")
+    assert facts["odoo_apps"].keys() == {"Quality", "Maintenance"}
+    pending = {**item, "classification_review": {"status": "pending_review", "apps": ["quality"]}}
+    assert pr.item_apps(pending) == ["inventory"]
+
+
+def test_facts_say_which_client_problems_standard_odoo_meets():
+    problem = {**approved("r1", "configuration", "Track demo equipment issued", apps=["maintenance"]),
+               "comparison_kind": "pain_point"}
+    facts = pr.build_facts([problem, approved("r2", "standard", "General ledger")], [], None, [], "20.0")
+    assert facts["problems_met_by_standard"] == ["Track demo equipment issued (Configuration: Maintenance)"]
+
+
+def test_a_consultant_note_on_a_partial_row_is_the_whole_remark():
+    item = approved("r1", "partial", "Vendor evaluation", gaps=["Missing evidence of scoring"])
+    item["classification_review"]["note"] = "A formal scorecard is added as a small extension"
+    rows = _matrix_rows(item)
+    assert "To build" not in rows and "A formal scorecard is added as a small extension." in rows
+
+
+def _matrix_rows(item: dict) -> str:
+    return _text(pr.build_documents(_inputs(pr.default_outline(), items=[item]))["proposal"])

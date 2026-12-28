@@ -18,6 +18,7 @@ from typing import Callable, Iterable, Iterator, Sequence
 from openai import BadRequestError, OpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from api.llm import tokens_per_minute
 from api.odoo_search import requirement_query
 from api.requirements_extraction import _comparison_text
 
@@ -43,7 +44,7 @@ EDITIONS = ("community", "enterprise", "unknown")
 
 PASSAGE_CHARS = int(os.environ.get("ODOO_CLASSIFY_PASSAGE_CHARS", "1200"))
 MAX_REQUEST_TOKENS = int(os.environ.get("ODOO_CLASSIFY_MAX_REQUEST_TOKENS", "4500"))
-TOKENS_PER_MINUTE = int(os.environ.get("GROQ_TOKENS_PER_MINUTE", "8000"))
+TOKENS_PER_MINUTE = tokens_per_minute()
 # Output and reasoning tokens also count against the provider's per-minute budget.
 OUTPUT_TOKENS_PER_ITEM = 500
 MIN_QUOTE_WORDS = 4

@@ -126,12 +126,20 @@ def item_fit(item: dict) -> str | None:
     return review.get("fit") or item["classification"]["fit"]
 
 
+def item_apps(item: dict) -> list[str]:
+    """The Odoo apps of an item: those the consultant set when approving it, else the classifier's."""
+    review = item.get("classification_review") or {}
+    if review.get("status") == "approved" and review.get("apps") is not None:
+        return list(review["apps"])
+    return list((item.get("classification") or {}).get("apps") or [])
+
+
 def estimate_key(item: dict) -> str:
     """Changes when the wording, the approved fit, the gaps or the apps change."""
     classification = item.get("classification") or {}
     raw = json.dumps([
         requirement_query(item), item_fit(item), classification.get("gaps") or [],
-        sorted(classification.get("apps") or []),
+        sorted(item_apps(item)),
     ])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -209,7 +217,7 @@ def _requirement_block(position: int, item: dict, references: Sequence[dict]) ->
         f"id: {position}",
         f"text: {requirement_query(item)}",
         f"fit: {item_fit(item)}",
-        f"apps: {', '.join(classification.get('apps') or []) or 'not stated'}",
+        f"apps: {', '.join(item_apps(item)) or 'not stated'}",
     ]
     if item.get("requirement_type"):
         lines.append(f"type: {item['requirement_type']}")
@@ -409,7 +417,7 @@ def app_usage(items: Sequence[dict]) -> dict[str, dict[str, int]]:
         fit = item_fit(item)
         if fit not in ESTIMABLE_FITS:
             continue
-        for app in (item.get("classification") or {}).get("apps") or []:
+        for app in item_apps(item):
             usage.setdefault(app, {})
             usage[app][fit] = usage[app].get(fit, 0) + 1
     return dict(sorted(usage.items()))
@@ -779,7 +787,7 @@ def summarize(items: Sequence[dict], app_setup: dict[str, dict], settings: dict)
         for task in item["estimate"].get("tasks") or []:
             by_activity[task["activity"]] = by_activity.get(task["activity"], 0) + task["expected"] * scale
         by_fit[fit] = by_fit.get(fit, 0) + hours
-        apps = (item.get("classification") or {}).get("apps") or ["(no app)"]
+        apps = item_apps(item) or ["(no app)"]
         for app in apps:
             by_app[app] = by_app.get(app, 0) + hours / len(apps)
         rows.append({"id": item["id"], "requirement_id": item.get("requirement_id"), "fit": fit,

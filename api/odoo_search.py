@@ -28,7 +28,7 @@ from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from api import embeddings, storage
-from api.llm import groq_client
+from api.llm import batch_delay, groq_client
 
 
 RRF_K = int(os.environ.get("ODOO_RRF_K", "60"))
@@ -42,7 +42,7 @@ RERANK_CALLS_PER_MINUTE = int(os.environ.get("COHERE_RERANK_CALLS_PER_MINUTE", "
 # At most this many evidence passages from one page, so the evidence covers several pages.
 PER_PAGE_LIMIT = int(os.environ.get("ODOO_EVIDENCE_PER_PAGE", "2"))
 REWRITE_BATCH = int(os.environ.get("ODOO_QUERY_REWRITE_BATCH", "15"))
-REWRITE_DELAY = float(os.environ.get("GROQ_BATCH_DELAY_SECONDS", "20"))
+REWRITE_DELAY = batch_delay()
 # Labels for the best evidence. Reranked scores and raw cosine similarity live on different
 # scales, so each has its own thresholds. Calibrate with `python -m api.retrieval_eval`.
 RERANK_STRONG = float(os.environ.get("ODOO_RERANK_STRONG_SCORE", "0.6"))
@@ -440,8 +440,9 @@ def search_items(
                 "evidence_basis": "reranked" if rerank_scores else "fused_rank",
                 "odoo_evidence": evidence,
                 "comparison_status": evidence_status(evidence, bool(rerank_scores)),
-                # Retrieval finds related documentation; the classification step decides fit.
-                "fit_status": None,
+                # Retrieval finds related documentation; the classification step decides fit, so a fit
+                # already decided is kept until the item is classified again.
+                "fit_status": item.get("fit_status"),
             }
             results.append(updated)
             if on_item:

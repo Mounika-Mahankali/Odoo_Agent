@@ -104,7 +104,7 @@ def render_extraction_controls(document_id: str, groq_configured: bool, replace_
     with st.expander("Review the text that will be sent", expanded=True):
         st.caption(
             "Edit this text to remove anything personal that was missed. The edited text below is exactly "
-            "what Groq receives. Keep the [SOURCE_INDEX=...] marker lines unchanged."
+            f"what {LLM_NAME} receives. Keep the [SOURCE_INDEX=...] marker lines unchanged."
         )
         approved_text = st.text_area(
             "Text to send",
@@ -114,18 +114,18 @@ def render_extraction_controls(document_id: str, groq_configured: bool, replace_
         )
         consent_version = hashlib.sha256(approved_text.encode("utf-8")).hexdigest()[:12]
         consent = st.checkbox(
-            "I reviewed this exact text and approve sending it to Groq for requirement extraction.",
+            f"I reviewed this exact text and approve sending it to {LLM_NAME} for requirement extraction.",
             key=f"redaction-consent-{document_id}-{consent_version}",
         )
         if not groq_configured:
-            st.info("Add GROQ_API_KEY to the local .env file, then recreate the API container to enable extraction.")
+            st.info(f"Add {LLM_KEY} to the local .env file, then recreate the API container to enable extraction.")
         if st.button(
             "Replace the current items" if replace_existing else "Extract requirements",
             disabled=not (consent and groq_configured),
             key=f"extract-requirements-{document_id}-{replace_existing}",
         ):
             try:
-                with st.spinner("Extracting with Groq. Long RFPs take several minutes\u2026"):
+                with st.spinner(f"Extracting with {LLM_NAME}. Long RFPs take several minutes\u2026"):
                     result = requests.post(
                         f"{API_URL}/api/rfps/{document_id}/requirements/extract",
                         json={
@@ -315,7 +315,7 @@ def render_search_settings(document_id: str) -> None:
         )
     notes = []
     if not settings["rewrite_enabled"]:
-        notes.append("query rewriting is off (no GROQ_API_KEY)")
+        notes.append(f"query rewriting is off (no {LLM_KEY})")
     if not settings["rerank_enabled"]:
         notes.append("reranking is off (no COHERE_API_KEY)")
     if notes:
@@ -575,16 +575,20 @@ def render_classification(document_id: str, items: list[dict]) -> None:
     approved = [item for item in classified if (item.get("classification_review") or {}).get("status") == "approved"]
     counts: dict[str, int] = {}
     for item in approved:
-        counts[item["fit_status"]] = counts.get(item["fit_status"], 0) + 1
+        # The consultant's approved fit is the decision; fit_status is only a copy of it.
+        fit = (item.get("classification_review") or {}).get("fit") or item.get("fit_status") \
+            or item["classification"].get("fit") or "needs_review"
+        counts[fit] = counts.get(fit, 0) + 1
     st.info(
         f"{len(approved)}/{len(classified)} classifications approved. "
-        + (", ".join(f"{FIT_LABELS[fit]}: {count}" for fit, count in counts.items()) if counts else "")
+        + (", ".join(f"{FIT_LABELS.get(fit, fit)}: {count}" for fit, count in counts.items()) if counts else "")
     )
 
     def review_payload(item: dict, **changes) -> dict:
         review = item.get("classification_review") or {}
         return {"id": item["id"], "fit": review.get("fit") or item["classification"]["fit"],
-                "status": review.get("status", "pending_review"), "note": review.get("note", ""), **changes}
+                "status": review.get("status", "pending_review"), "note": review.get("note", ""),
+                "apps": review.get("apps"), **changes}
 
     confident = [
         item for item in classified
@@ -617,7 +621,7 @@ def render_classification(document_id: str, items: list[dict]) -> None:
             "Requirement": item["comparison_text"],
             "Model verdict": FIT_LABELS.get(classification["fit"], classification["fit"]),
             "Fit": review.get("fit") or classification["fit"],
-            "Apps": ", ".join(classification.get("apps") or []),
+            "Apps": ", ".join(review["apps"] if review.get("apps") is not None else classification.get("apps") or []),
             "Edition": classification.get("edition", "unknown"),
             "Confidence": classification.get("confidence"),
             "Rationale": classification.get("rationale", ""),
@@ -637,7 +641,11 @@ def render_classification(document_id: str, items: list[dict]) -> None:
             "Requirement": st.column_config.TextColumn(disabled=True, width="large"),
             "Model verdict": st.column_config.TextColumn(disabled=True, width="small"),
             "Fit": st.column_config.SelectboxColumn(options=list(FIT_LABELS), required=True, width="small"),
-            "Apps": st.column_config.TextColumn(disabled=True, width="small"),
+            "Apps": st.column_config.TextColumn(
+                width="small",
+                help="Odoo apps that answer this row, comma-separated app identifiers (for example quality, "
+                     "maintenance, field_service). Used for the matrix, the modules chapter and the estimate.",
+            ),
             "Edition": st.column_config.TextColumn(disabled=True, width="small"),
             "Confidence": st.column_config.NumberColumn(disabled=True, format="%.2f", width="small"),
             "Rationale": st.column_config.TextColumn(disabled=True, width="large"),
@@ -647,13 +655,18 @@ def render_classification(document_id: str, items: list[dict]) -> None:
                 options=REVIEW_STATUSES, required=True, width="small",
                 help="approved: use the Fit column. rejected: leave this row out of the estimate and proposal.",
             ),
-            "Note": st.column_config.TextColumn(width="medium"),
+            "Note": st.column_config.TextColumn(
+                width="medium",
+                help="On an approved row this replaces the remark in the proposal's requirements table, so the "
+                     "client reads it. Required when you change the fit.",
+            ),
         },
     )
     if st.button("Save classification review", key=f"save-classification-{document_id}"):
         if hasattr(edited, "to_dict"):
             edited = edited.to_dict("records")
-        payload = [{"id": row["id"], "fit": row["Fit"], "status": row["Decision"], "note": row["Note"] or ""}
+        payload = [{"id": row["id"], "fit": row["Fit"], "status": row["Decision"], "note": row["Note"] or "",
+                    "apps": [app.strip() for app in (row["Apps"] or "").split(",") if app.strip()]}
                    for row in edited]
         saved = requests.put(f"{API_URL}/api/rfps/{document_id}/comparison-items/review", json=payload, timeout=30)
         if saved.status_code >= 400:
@@ -948,7 +961,7 @@ def render_client_questions(document_id: str, summary: dict) -> None:
         if summary.get("merged_questions_stale"):
             st.warning("Estimates changed since the questions were merged; merge them again.")
         if st.button("Merge questions" if not merged else "Merge questions again", key=f"merge-q-{document_id}",
-                     help="Merges overlapping questions into a short list by topic (one or two Groq requests). "
+                     help=f"Merges overlapping questions into a short list by topic (one or two {LLM_NAME} requests). "
                           "This list goes into the proposal's clarifications section."):
             start_job(document_id, "estimate", "effort_estimate", False, part="questions")
         if merged:
@@ -1078,7 +1091,7 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
                                    help="0 uses the number stated in the RFP, if any.")
         details = payload.get("client_details") or []
         if details:
-            with st.expander(f"Client details found in the RFP ({len(details)}): stored locally, never sent to Groq"):
+            with st.expander(f"Client details found in the RFP ({len(details)}): stored locally, never sent to {LLM_NAME}"):
                 st.caption("Masked before extraction and kept in this database. Copy the client name and contact "
                            "from here; the draft restores every masked name, e-mail and phone in the file. "
                            "E-mails and phones are kept only for RFPs extracted after this was added.")
@@ -1112,13 +1125,17 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
         hosting_price = col_l.number_input("Hosting cost per year (optional)", min_value=0.0,
                                            value=float(settings.get("hosting_price") or 0), step=1000.0,
                                            key=f"proposal-hosting-price-{document_id}")
-        options = payload.get("app_options") or []
+        derived = payload.get("derived_modules") or []
+        options = list(dict.fromkeys([*(payload.get("app_options") or []), *derived]))
         chosen = [app for app in settings.get("modules") or [] if app in options]
         modules = st.multiselect(
-            "Modules chapter (empty: derived from the approved verdicts)", options, default=chosen,
+            "Modules chapter: the apps of the approved rows; remove or add apps", options,
+            default=chosen or [app for app in derived if app in options],
             format_func=lambda app: app.replace("_", " ").title(), key=f"proposal-modules-{document_id}",
-            help="Last draft listed: " + (", ".join(app.replace("_", " ").title()
-                                                   for app in payload.get("modules") or []) or "nothing yet"))
+            help="Starts from the apps in the approved classifications (set a row's apps in the classification "
+                 "review). This list replaces them in the proposal, so keep every module the proposal offers.")
+        if modules == [app for app in derived if app in options]:
+            modules = []  # unchanged: keep following the approved rows as they change
         if st.button("Save settings", key=f"save-proposal-settings-{document_id}") and put_json(
             f"/api/rfps/{document_id}/proposal-settings",
             {"client_name": client_name, "title": title, "currency": currency, "day_rate": day_rate or None,
@@ -1192,7 +1209,7 @@ def render_requirement_review(document_id: str, groq_configured: bool) -> None:
     if not payload["items"]:
         st.caption(
             "Names and contact details are masked locally first. You review the masked text, then it is sent "
-            "to Groq in batches. Nothing is compared with Odoo at this stage."
+            f"to {LLM_NAME} in batches. Nothing is compared with Odoo at this stage."
         )
         render_extraction_controls(document_id, groq_configured, replace_existing=False)
         render_missed_items(document_id, payload)
@@ -1234,10 +1251,13 @@ st.markdown('<p class="eyebrow">RFP WORKSPACE / INTAKE</p>', unsafe_allow_html=T
 st.title("Start with the source.")
 st.write("Upload a PDF or DOCX RFP. The API validates it, extracts text and references, then saves it to PostgreSQL.")
 
+LLM_NAME, LLM_KEY = "the AI provider", "the AI provider's API key"
 try:
     health = requests.get(f"{API_URL}/health", timeout=3)
     health.raise_for_status()
     groq_configured = health.json().get("groq_configured", False)
+    LLM_NAME = health.json().get("llm_provider") or "Groq"
+    LLM_KEY = health.json().get("llm_key_name") or "GROQ_API_KEY"
 except requests.RequestException:
     st.error("The RFP API is unavailable. Check that all Compose services are running.")
     st.stop()

@@ -12,7 +12,6 @@ from functools import lru_cache
 from typing import Iterable
 
 import spacy
-from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -584,14 +583,14 @@ def extract_requirement_candidates(
     that could not be found verbatim in the source (for the consultant to check).
     """
     max_chunk_chars = int(os.environ.get("RFP_EXTRACTION_CHUNK_CHARS", "2800"))
-    batch_delay = float(os.environ.get("GROQ_BATCH_DELAY_SECONDS", "20"))
+    from api.llm import batch_delay as provider_batch_delay, llm_client, provider_label
+
+    batch_delay = provider_batch_delay()
     chunks = _chunk_blocks(redacted_blocks, max_chunk_chars)
     if not chunks:
         return [], []
 
-    from api.llm import GROQ_BASE_URL, GroqClient
-
-    client = GroqClient(api_key, client=OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, timeout=120, max_retries=2))
+    client = llm_client(api_key, timeout=180, max_retries=2)
     system_prompt = _system_prompt()
     full_text_by_index = {int(block["source_index"]): _comparison_text(str(block["text"])) for block in redacted_blocks}
 
@@ -617,7 +616,7 @@ def extract_requirement_candidates(
         )
         content = response.choices[0].message.content
         if not content:
-            raise ValueError("Groq returned no structured requirement list.")
+            raise ValueError(f"{provider_label()} returned no structured requirement list.")
         batch = RequirementBatch.model_validate_json(content)
 
         normalized_blocks = [(block, _comparison_text(str(block["text"]))) for block in chunk]
