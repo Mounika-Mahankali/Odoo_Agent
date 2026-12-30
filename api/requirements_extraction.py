@@ -62,7 +62,8 @@ COMPARABLE_KINDS = frozenset({"requirement", "pain_point"})
 REVIEW_ONLY_KINDS = ("possible_coverage_gap", "unclassified")
 ALL_KINDS = (*RECORD_KINDS, *REVIEW_ONLY_KINDS)
 
-_PLACEHOLDER = re.compile(r"\[(?:ORG|PERSON|EMAIL|PHONE)_\d+\]")
+# SPEAKER placeholders come from workshop transcripts, whose speaker labels are masked before NER.
+_PLACEHOLDER = re.compile(r"\[(?:ORG|PERSON|EMAIL|PHONE|SPEAKER)_\d+\]")
 _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _URL = re.compile(r"\b(?:https?://|www\.)\S+", re.I)
 _WORD = re.compile(r"[A-Za-z][A-Za-z'\u2019]*")
@@ -307,7 +308,9 @@ def redact_sections(
                 continue
             start, end = _trim_entity(source, entity.start_char, entity.end_char)
             surface = source[start:end].strip()
-            if len(surface) < 2 or surface in surfaces or _PLACEHOLDER.fullmatch(surface):
+            # _trim_entity drops the brackets, so "[EMAIL_1]" arrives as "EMAIL_1"; never mask a placeholder.
+            if (len(surface) < 2 or surface in surfaces or _PLACEHOLDER.fullmatch(surface)
+                    or _PLACEHOLDER.fullmatch(f"[{surface}]")):
                 continue
             if _kept_by_consultant(surface, keep):
                 kept.setdefault(surface.casefold(), surface)

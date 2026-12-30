@@ -65,6 +65,7 @@ def ensure_application_database() -> None:
 
 def initialize_database() -> None:
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
     ensure_application_database()
     with connect() as connection:
         connection.execute(
@@ -171,6 +172,54 @@ def initialize_database() -> None:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )"""
         )
+        # Phase 2: client workshop transcripts. `segments` holds the parsed original (local only);
+        # `approved_segments` holds the redacted text the consultant approved for the LLM steps.
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS rfp_transcripts (
+                id TEXT PRIMARY KEY,
+                rfp_id TEXT NOT NULL REFERENCES rfp_documents(id) ON DELETE CASCADE,
+                original_name TEXT NOT NULL,
+                extension TEXT NOT NULL CHECK (extension IN ('txt', 'vtt', 'srt', 'docx', 'pdf')),
+                size_bytes BIGINT NOT NULL,
+                sha256 TEXT NOT NULL,
+                uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                storage_key TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                meeting_date DATE,
+                segments JSONB NOT NULL,
+                speakers JSONB NOT NULL DEFAULT '[]'::jsonb,
+                status TEXT NOT NULL DEFAULT 'uploaded' CHECK (status IN ('uploaded', 'approved')),
+                approved_segments JSONB,
+                redaction_map JSONB NOT NULL DEFAULT '{}'::jsonb,
+                keep_terms JSONB NOT NULL DEFAULT '[]'::jsonb,
+                approved_at TIMESTAMPTZ,
+                UNIQUE (rfp_id, sha256)
+            )"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rfp_transcripts_rfp ON rfp_transcripts (rfp_id, uploaded_at)"
+        )
+        # The client questions as sent before the workshops, frozen with ids (Q-001...) when the first transcript
+        # is processed; and what each transcript yielded (answers now, later phase-2 results in more columns).
+        connection.execute("ALTER TABLE rfp_documents ADD COLUMN IF NOT EXISTS workshop_questions JSONB")
+        # The consultant's phase-2 decisions (answers, requirement changes, contradictions), the contradictions
+        # found between workshops, and the user stories per comparison item.
+        connection.execute(
+            """ALTER TABLE rfp_documents
+               ADD COLUMN IF NOT EXISTS workshop_review JSONB,
+               ADD COLUMN IF NOT EXISTS workshop_conflicts JSONB,
+               ADD COLUMN IF NOT EXISTS user_stories JSONB"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS rfp_workshop_results (
+                transcript_id TEXT PRIMARY KEY REFERENCES rfp_transcripts(id) ON DELETE CASCADE,
+                rfp_id TEXT NOT NULL REFERENCES rfp_documents(id) ON DELETE CASCADE,
+                answers JSONB,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )"""
+        )
+        # Requirement findings and the workshop summary of each transcript.
+        connection.execute("ALTER TABLE rfp_workshop_results ADD COLUMN IF NOT EXISTS analysis JSONB")
         # Background jobs run inside the API process; any left running were cut off by a restart.
         connection.execute(
             """UPDATE rfp_jobs SET status = 'failed', message = 'Interrupted by an API restart. Start it again.',
@@ -747,3 +796,173 @@ def save_library(entries: dict[str, str]) -> None:
                    ON CONFLICT (key) DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()""",
                 (key, content),
             )
+
+
+# --- Phase 2: workshop transcripts ---
+
+TRANSCRIPT_DIR = UPLOAD_DIR / "transcripts"
+_TRANSCRIPT_SUMMARY = """id, rfp_id, original_name, extension, size_bytes, uploaded_at, title, meeting_date, speakers,
+    status, approved_at, jsonb_array_length(segments) AS segment_count"""
+
+
+def transcript_storage_key(transcript_id: str, original_name: str, extension: str) -> str:
+    """Transcripts sit in a subfolder of the mounted uploads folder, named like RFP uploads."""
+    return "uploads/transcripts/" + Path(visible_storage_key(transcript_id, original_name, extension)).name
+
+
+def insert_transcript(record: dict[str, Any]) -> dict[str, Any]:
+    """Save a parsed transcript; the same file uploaded again for the same RFP returns the existing id."""
+    with connect() as connection:
+        inserted = connection.execute(
+            """INSERT INTO rfp_transcripts
+               (id, rfp_id, original_name, extension, size_bytes, sha256, uploaded_at, storage_key, title,
+                meeting_date, segments, speakers)
+               VALUES (%(id)s, %(rfp_id)s, %(original_name)s, %(extension)s, %(size_bytes)s, %(sha256)s,
+                       %(uploaded_at)s, %(storage_key)s, %(title)s, %(meeting_date)s, %(segments)s::jsonb,
+                       %(speakers)s::jsonb)
+               ON CONFLICT (rfp_id, sha256) DO NOTHING
+               RETURNING id""",
+            {**record, "segments": json.dumps(record["segments"], ensure_ascii=False),
+             "speakers": json.dumps(record["speakers"], ensure_ascii=False)},
+        ).fetchone()
+        if inserted:
+            return {"id": inserted["id"], "created": True}
+        existing = connection.execute(
+            "SELECT id FROM rfp_transcripts WHERE rfp_id = %s AND sha256 = %s", (record["rfp_id"], record["sha256"])
+        ).fetchone()
+        return {"id": existing["id"], "created": False}
+
+
+def list_transcripts(rfp_id: str) -> list[dict[str, Any]]:
+    """Transcripts of an RFP in meeting order, without their text."""
+    with connect() as connection:
+        return connection.execute(
+            f"""SELECT {_TRANSCRIPT_SUMMARY} FROM rfp_transcripts WHERE rfp_id = %s
+                ORDER BY meeting_date NULLS LAST, uploaded_at""",
+            (rfp_id,),
+        ).fetchall()
+
+
+def get_transcript(rfp_id: str, transcript_id: str) -> dict[str, Any] | None:
+    with connect() as connection:
+        return connection.execute(
+            "SELECT * FROM rfp_transcripts WHERE rfp_id = %s AND id = %s", (rfp_id, transcript_id)
+        ).fetchone()
+
+
+def approve_transcript(
+    transcript_id: str, segments: list[dict[str, Any]], redaction_map: dict[str, str], keep_terms: list[str]
+) -> None:
+    """Store the redacted text the consultant approved for the LLM, with the local placeholder map."""
+    with connect() as connection:
+        connection.execute(
+            """UPDATE rfp_transcripts SET status = 'approved', approved_segments = %s::jsonb,
+                   redaction_map = %s::jsonb, keep_terms = %s::jsonb, approved_at = NOW()
+               WHERE id = %s""",
+            (json.dumps(segments, ensure_ascii=False), json.dumps(redaction_map, ensure_ascii=False),
+             json.dumps(keep_terms, ensure_ascii=False), transcript_id),
+        )
+
+
+def delete_transcript(rfp_id: str, transcript_id: str) -> str | None:
+    """Delete the record and return its storage key so the caller can remove the file."""
+    with connect() as connection:
+        row = connection.execute(
+            "DELETE FROM rfp_transcripts WHERE rfp_id = %s AND id = %s RETURNING storage_key", (rfp_id, transcript_id)
+        ).fetchone()
+    return row["storage_key"] if row else None
+
+
+def set_workshop_questions(document_id: str, questions: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            "UPDATE rfp_documents SET workshop_questions = %s::jsonb WHERE id = %s",
+            (json.dumps(questions, ensure_ascii=False), document_id),
+        )
+
+
+def save_workshop_answers(rfp_id: str, transcript_id: str, answers: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            """INSERT INTO rfp_workshop_results (transcript_id, rfp_id, answers, updated_at)
+               VALUES (%s, %s, %s::jsonb, NOW())
+               ON CONFLICT (transcript_id) DO UPDATE SET answers = EXCLUDED.answers, updated_at = NOW()""",
+            (transcript_id, rfp_id, json.dumps(answers, ensure_ascii=False)),
+        )
+
+
+def list_workshop_results(rfp_id: str) -> dict[str, dict[str, Any]]:
+    """Phase-2 results by transcript id."""
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT * FROM rfp_workshop_results WHERE rfp_id = %s", (rfp_id,)
+        ).fetchall()
+    return {row["transcript_id"]: row for row in rows}
+
+
+def save_workshop_analysis(rfp_id: str, transcript_id: str, analysis: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            """INSERT INTO rfp_workshop_results (transcript_id, rfp_id, analysis, updated_at)
+               VALUES (%s, %s, %s::jsonb, NOW())
+               ON CONFLICT (transcript_id) DO UPDATE SET analysis = EXCLUDED.analysis, updated_at = NOW()""",
+            (transcript_id, rfp_id, json.dumps(analysis, ensure_ascii=False)),
+        )
+
+
+def _set_document_json(column: str, document_id: str, value: dict[str, Any]) -> None:
+    with connect() as connection:
+        connection.execute(
+            sql.SQL("UPDATE rfp_documents SET {} = %s::jsonb WHERE id = %s").format(sql.Identifier(column)),
+            (json.dumps(value, ensure_ascii=False), document_id),
+        )
+
+
+def set_workshop_review(document_id: str, review: dict[str, Any]) -> None:
+    _set_document_json("workshop_review", document_id, review)
+
+
+def set_workshop_conflicts(document_id: str, conflicts: dict[str, Any]) -> None:
+    _set_document_json("workshop_conflicts", document_id, conflicts)
+
+
+def set_user_stories(document_id: str, stories: dict[str, Any]) -> None:
+    _set_document_json("user_stories", document_id, stories)
+
+
+def approved_transcripts(rfp_id: str) -> list[dict[str, Any]]:
+    """Approved transcripts in meeting order with their placeholder maps and approved text."""
+    with connect() as connection:
+        return connection.execute(
+            """SELECT id, title, original_name, meeting_date, redaction_map, approved_segments
+               FROM rfp_transcripts WHERE rfp_id = %s AND status = 'approved'
+               ORDER BY meeting_date NULLS LAST, uploaded_at""",
+            (rfp_id,),
+        ).fetchall()
+
+
+def modify_requirements(rfp_id: str, changes: dict[str, dict[str, Any]]) -> int:
+    """Apply field changes to requirement records by internal id, in one locked update."""
+    if not changes:
+        return 0
+    with connect() as connection:
+        bundle = connection.execute(
+            "SELECT requirements FROM rfp_requirement_extractions WHERE rfp_id = %s FOR UPDATE", (rfp_id,)
+        ).fetchone()
+        if not bundle:
+            raise ValueError("No extracted requirement bundle exists for this RFP.")
+        requirements = bundle["requirements"]
+        found = 0
+        for record in requirements:
+            if record["id"] in changes:
+                fields = changes[record["id"]]
+                flags = fields.pop("add_flag", None)
+                record.update(fields)
+                if flags and flags not in (record.get("review_flags") or []):
+                    record["review_flags"] = [*(record.get("review_flags") or []), flags]
+                found += 1
+        connection.execute(
+            "UPDATE rfp_requirement_extractions SET requirements = %s::jsonb, updated_at = NOW() WHERE rfp_id = %s",
+            (json.dumps(requirements, ensure_ascii=False), rfp_id),
+        )
+    return found

@@ -116,6 +116,16 @@ LIBRARY_FOR_BLOCK = {
 LIBRARY_EXTRAS = {"risks": "risks", "assumptions_exclusions": "terms", "commercials": "deliverables"}
 # Blocks always included; added as appendices when the RFP's own structure leaves them out.
 CORE_BLOCKS = ("requirement_response", "assumptions_exclusions", "clarifications")
+# Blocks the company structure delivers outside the proposal document when its blueprint has no place for them:
+# the compliance matrix is an Excel download (and an annex of the workshop report), the client questions have
+# their own export. An RFP that asks for one gets a review note instead of a long annexure.
+SEPARATE_BLOCKS = {
+    "requirement_response": "The RFP asks for a requirement-by-requirement response ({refs}). It is not in the "
+                            "proposal document: download the compliance matrix (Excel) next to the proposal and send "
+                            "it with the proposal.",
+    "clarifications": "The RFP asks for a list of clarifications ({refs}). It is not in the proposal document: send "
+                      "the client questions export with the proposal.",
+}
 # Changing the outline rules invalidates outlines cached from older rules.
 OUTLINE_VERSION = "2"
 DEFAULT_OUTLINE = [
@@ -326,9 +336,15 @@ def complete_outline(outline: dict, library: dict[str, str]) -> dict:
 
 
 # Blocks the company structure answers inside another block's chapter (an RFP asking for "our understanding"
-# is answered by the executive summary, "solution" by the modules in scope, "plan"/"effort" by the pricing chapter).
+# is answered by the executive summary, "solution" and "customisations" by the modules in scope (each gap is in the
+# compliance matrix), "plan"/"effort" by the pricing chapter).
 BLOCK_HOME = {"business_understanding": "executive_summary", "solution_overview": "module_scope",
-              "project_plan": "commercials", "effort_estimate": "commercials"}
+              "project_plan": "commercials", "effort_estimate": "commercials", "customisations": "module_scope"}
+
+
+# An RFP chapter that names the offer itself ("Offer document of the supplier", "Complete proposal"): this document.
+_SELF_CHAPTER = re.compile(r"^(?:the\s+)?(?:complete\s+|full\s+|technical\s+)?(?:offer|proposal|bid|tender)"
+                           r"(?:\s+(?:document|submission))?(?:\s+of\s+the\s+(?:supplier|bidder|vendor))?\s*$", re.I)
 
 
 def company_outline(blueprint: dict, rfp: dict) -> dict:
@@ -345,6 +361,8 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
         section = {"number": "", "title": str(entry.get("title") or CATALOG[blocks[0]]["title"]).strip(),
                    "blocks": blocks, "refs": [], "request_ids": [], "brief": "",
                    "image": str(entry.get("image") or "")}
+        if entry.get("toc_sections") is False:
+            section["toc_sections"] = False  # the table of contents lists the chapter, not its sub-sections
         (annexes if entry.get("annex") else sections).append(section)
     if not sections and not annexes:
         return rfp
@@ -354,16 +372,28 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
             home.setdefault(block, section)
     briefs: dict[int, list[str]] = {}
     extra: list[dict] = []
+    separate: dict[str, list[str]] = {}
     notes = [note for note in rfp.get("notes") or [] if note != PRICING_NOTE]
     for chapter in rfp.get("sections") or []:
         blocks = [*chapter["blocks"], *(ref["block"] for ref in chapter.get("refs") or [])]
         label = (f"{chapter['number']}. " if chapter.get("number") else "") + chapter["title"]
         for block in blocks:
             target = home.get(block) or home.get(BLOCK_HOME.get(block, ""))
+            if target is None and block in SEPARATE_BLOCKS:
+                if chapter["request_ids"]:  # asked for by the RFP, not an appendix our RFP structure added
+                    separate.setdefault(block, []).extend(chapter["request_ids"])
+                continue
             if block == "rfp_specific" or (target is None and block not in CATALOG):
                 if block == "rfp_specific" and not has_words(f"{chapter['title']} {chapter['brief']}"):
                     notes.append(f"RFP chapter \u201c{chapter['title']}\u201d has no content of its own; it is "
                                  "left out.")
+                elif block == "rfp_specific" and _SELF_CHAPTER.search(chapter["title"]):
+                    notes = [note for note in notes  # it is not "added as its own section" any more
+                             if not any(note.startswith(f"{request_id} was not placed")
+                                        for request_id in chapter["request_ids"])]
+                    notes.append(f"RFP chapter \u201c{chapter['title']}\u201d"
+                                 + (f" ({', '.join(chapter['request_ids'])})" if chapter["request_ids"] else "")
+                                 + " is this proposal itself; it is left out.")
                 elif block == "rfp_specific":
                     extra.append({"number": "", "title": chapter["title"], "blocks": ["rfp_specific"], "refs": [],
                                   "request_ids": list(chapter["request_ids"]), "brief": chapter["brief"],
@@ -384,9 +414,10 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
         section["number"] = str(position)
     for position, section in enumerate(annexes):
         section["title"] = f"Annexure {chr(ord('A') + position)}: {section['title']}"
+    notes += [SEPARATE_BLOCKS[block].format(refs=", ".join(dict.fromkeys(refs))) for block, refs in separate.items()]
     used = {block for section in main + annexes for block in section["blocks"]}
     for block in CORE_BLOCKS:
-        if block not in used:
+        if block not in used and block not in SEPARATE_BLOCKS:
             annexes.append({"number": "", "title": f"Annexure {chr(ord('A') + len(annexes))}: "
                             f"{CATALOG[block]['title']}", "blocks": [block], "refs": [], "request_ids": [],
                             "brief": "", "image": ""})
@@ -688,6 +719,7 @@ FACT_LABELS = {
     "effort_person_days": "Estimated effort in person-days",
     "effort_range_person_days": "Likely effort range in person-days",
     "clarification_questions": "Number of questions for the client",
+    "confirmed_with_client": "Confirmed by the client in the requirement workshops (question: answer)",
     "timeline_weeks": "Indicative duration in weeks (our plan, not the RFP's)",
     "timeline_range_weeks": "Likely duration range in weeks (our plan)",
     "phases": "Indicative phases",
@@ -762,6 +794,9 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
         if item_fit(item):
             assumptions.extend(classification.get("assumptions") or [])
             assumptions.extend((item.get("estimate") or {}).get("assumptions") or [])
+    workshop = (summary or {}).get("workshop_clarifications") or []
+    # Assumptions the consultant approved for questions the workshops did not (fully) answer.
+    assumptions.extend(row["assumption"] for row in workshop if row.get("assumption"))
     labels = {module["app"]: module["label"] for module in in_scope or []}
     facts = {
         "odoo_version": version,
@@ -774,9 +809,10 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
         "requirements_total": len(items),
         "requirements_by_fit": fits,
         "requirements_by_module": dict(sorted(modules.items(), key=lambda kv: -kv[1])),
-        "odoo_apps": dict(sorted(((labels.get(app) or app_label(app), count) for app, count in apps.items()
-                                  if in_scope is None or app in labels),
-                                 key=lambda kv: -kv[1])),
+        "odoo_apps": dict(sorted(
+            ((labels.get(app) or app_label(app), count) for app, count in apps.items() if in_scope is None)
+            if in_scope is None else ((module["label"], apps.get(module["app"], 0)) for module in in_scope),
+            key=lambda kv: -kv[1])),
         "customisations": _trim_lines(customisations, FACT_CHARS["customisations"]),
         "problems_met_by_standard": _trim_lines(met, FACT_CHARS["met"]),
         "assumptions_raw": _trim_lines(_dedupe(assumptions), FACT_CHARS["assumptions"]),
@@ -790,6 +826,10 @@ def build_facts(items: Sequence[dict], requirements: Sequence[dict], summary: di
         per_day = float(summary.get("hours_per_day") or 8)
         facts["effort_range_person_days"] = [round(low / per_day, 1), round(high / per_day, 1)]
         facts["clarification_questions"] = len(summary.get("merged_questions") or summary.get("client_questions") or [])
+    if workshop:
+        facts["clarification_questions"] = sum(row["outcome"] == "open" for row in workshop)
+        facts["confirmed_with_client"] = _trim_lines(
+            [f"{row['question']}: {row['answer']}" for row in workshop if row.get("answer")], FACT_CHARS["context"])
     if plan:
         facts["timeline_weeks"] = plan_weeks(plan)
         low, high = timeline_range(plan, summary)
@@ -1335,7 +1375,31 @@ def _table(document, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> N
             else:
                 cell.paragraphs[0].add_run(text)
     _fit_columns(document, table, headers, rows)
+    _keep_table_together(table)
     document.add_paragraph()
+
+
+_SHORT_TABLE_ROWS = 8
+
+
+def _keep_table_together(table) -> None:
+    """The header row repeats on every page and is never left alone at a page's foot; a short table stays on one
+    page. Rows of a long table (the compliance matrix) may split, or each tall row would leave half a page blank."""
+    from docx.oxml import OxmlElement
+
+    rows = list(table.rows)
+    short = len(rows) <= _SHORT_TABLE_ROWS
+    together = len(rows) if short else 1
+    for index, row in enumerate(rows):
+        properties = row._tr.get_or_add_trPr()
+        if short:
+            properties.append(OxmlElement("w:cantSplit"))
+        if index == 0:
+            properties.append(OxmlElement("w:tblHeader"))
+        if index < together - 1 or (index == 0 and len(rows) > 1):
+            for cell in row.cells:
+                for paragraph in cell.paragraphs:
+                    paragraph.paragraph_format.keep_with_next = True
 
 
 def _fit_columns(document, table, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
@@ -1368,15 +1432,27 @@ def _fit_columns(document, table, headers: Sequence[str], rows: Sequence[Sequenc
     for row in table.rows:
         for cell, cell_width in zip(row.cells, widths):
             cell.width = Emu(cell_width)
+    # The table grid gets the same widths: Word lays out by the cell widths, LibreOffice and other viewers by the
+    # grid, and the table-of-contents page numbers come from a LibreOffice layout.
+    from docx.oxml.ns import qn
+    for column, cell_width in zip(table._tbl.tblGrid.iterchildren(qn("w:gridCol")), widths):
+        column.set(qn("w:w"), str(int(cell_width / 635)))  # twentieths of a point
 
 
 def _days(hours: float, per_day: float) -> str:
     return f"{hours / per_day:,.1f}"
 
 
-_INTERNAL_WORDING = re.compile(
-    r"\b(?:the\s+)?(?:supplied|provided|retrieved|cited|given)?\s*(?:documentation\s+)?(?:passages?|excerpts?)\b",
-    re.I)
+# The leading words are optional as whole words with their own space, so "No passage" or "these passages" never
+# lose the space before "passage" ("Nothe Odoo documentation").
+_SOURCE_WORDS = r"(?:(?:supplied|provided|retrieved|cited|given)\s+)?(?:documentation\s+)?(?:passages?|excerpts?)\b"
+_INTERNAL_WORDING = re.compile(r"\b(?:(?:the|these|those|this|that)\s+)?" + _SOURCE_WORDS, re.I)
+# "the payroll passages" reads "the Odoo documentation on payroll".
+_TOPIC_SOURCE = re.compile(r"\b(?:the|these|those)\s+((?!(?:supplied|provided|retrieved|cited|given|documentation)\b)"
+                           r"[a-z][\w-]*(?:\s+(?!(?:supplied|provided|retrieved|cited|given|documentation)\b)"
+                           r"[a-z][\w-]*)?)\s+(?:passages?|excerpts?)\b", re.I)
+# "No passage mentions X" reads "Nothing in the Odoo documentation mentions X".
+_NO_SOURCE = re.compile(r"\b(no|none of the)\s+" + _SOURCE_WORDS, re.I)
 TO_CONFIRM_REMARK = "To be confirmed with the client during analysis."
 
 
@@ -1390,12 +1466,16 @@ _SINGULAR = {"describe": "describes", "show": "shows", "mention": "mentions", "c
              "demonstrate": "demonstrates", "support": "supports", "refer": "refers", "outline": "outlines",
              "detail": "details", "contain": "contains", "address": "addresses", "specify": "specifies",
              "discuss": "discusses", "suggest": "suggests", "reference": "references", "imply": "implies"}
-_PLURAL_VERB = re.compile(r"\b(the Odoo documentation)\s+((?:only|also|clearly|explicitly|mainly|mostly|"
+_PLURAL_VERB = re.compile(r"\b(the Odoo documentation(?: on [\w-]+(?: [\w-]+)?)?)\s+((?:only|also|clearly|explicitly|mainly|mostly|"
                           r"generally|does not|do not)\s+)?(" + "|".join(_SINGULAR) + r")\b", re.I)
 # Later in the same sentence: "... describes X but do not ...", "...; they do not ...".
 _LATER_PLURAL = re.compile(r"(\bOdoo documentation\b[^.!?]*?\b(?:but|and|yet)\s+)do not\b", re.I)
 _LATER_THEY = re.compile(r"(\bOdoo documentation\b[^.!?]*?[;,]\s*(?:but\s+|and\s+|yet\s+)?)they\s+(\w+)",
                          re.I)
+
+
+_NO_SOURCE_VERB = re.compile(r"(\bnothing in the Odoo documentation\s+)((?:explicitly|clearly|directly|specifically|"
+                             r"only|also)\s+)?(" + "|".join(_SINGULAR) + r")\b", re.I)
 
 
 def _singular_verb(match: re.Match) -> str:
@@ -1417,7 +1497,12 @@ def _singular_they(match: re.Match) -> str:
 
 def client_wording(text: str) -> str:
     """Rationales talk about retrieved passages; the client should read about the Odoo documentation."""
-    text = _INTERNAL_WORDING.sub("the Odoo documentation", text or "")
+    text = _NO_SOURCE.sub(lambda m: ("N" if m.group(0)[0].isupper() else "n") + "othing in the Odoo documentation",
+                          text or "")
+    text = _NO_SOURCE_VERB.sub(lambda m: m.group(1) + (m.group(2) or "") + _SINGULAR[m.group(3).lower()], text)
+    text = _TOPIC_SOURCE.sub(lambda m: ("The" if m.group(0)[0].isupper() else "the")
+                             + f" Odoo documentation on {m.group(1)}", text)
+    text = _INTERNAL_WORDING.sub("the Odoo documentation", text)
     text = _DOCUMENTATION.sub(lambda m: ("The" if m.group(0)[0].isupper() else "the") + " Odoo documentation", text)
     text = text.replace("Odoo Odoo", "Odoo").replace("  ", " ").strip()
     # The subject was plural ("passages"); the verb follows the new, singular one.
@@ -1449,6 +1534,87 @@ def duplicate_requirements(items: Sequence[dict]) -> list[list[str]]:
     for item in items:
         groups.setdefault(_wording_key(item.get("comparison_text") or ""), []).append(str(item.get("requirement_id")))
     return [ids for key, ids in groups.items() if key and len(ids) > 1]
+
+
+COMPLIANCE_HEADERS = ["#", "Requirement", "Response", "Odoo apps", "Remarks"]
+
+
+def compliance_rows(items: Sequence[dict], statements: dict[str, str] | None, replacements: dict[str, str],
+                    app_names: dict[str, str] | None = None) -> list[list]:
+    """The requirement compliance matrix: one numbered row per requirement (internal ids and page references mean
+    nothing to the client) with our response, the Odoo apps and a remark. Shared by the Excel download and the
+    workshop report."""
+    rows = []
+    for number, item in enumerate(unique_items(items, statements), start=1):
+        fit = item_fit(item) or "needs_review"
+        classification = item.get("classification") or {}
+        remark = _remark(item)
+        # A consultant's note is the whole remark; otherwise the gaps say what is built.
+        noted = ((item.get("classification_review") or {}).get("note") or "").strip()
+        if classification.get("gaps") and fit in ("partial", "custom") and not noted:
+            remark += " To build: " + to_build(classification["gaps"])
+        apps = ", ".join(app_label(app, app_names) for app in item_apps(item)) if item_fit(item) else ""
+        rows.append([number, _restore(requirement_wording(item, statements or {}), replacements),
+                     CLIENT_FIT_LABELS.get(fit, fit), apps, _restore(remark.strip(), replacements)])
+    return rows
+
+
+def compliance_xlsx(rows: Sequence[Sequence[Any]], *, title: str) -> bytes:
+    """The compliance matrix as an Excel workbook: a title line, a frozen bold header and wrapped text."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Compliance matrix"
+    sheet.append([f"Requirement compliance matrix \u2014 {title}"])
+    sheet["A1"].font = Font(bold=True, size=13)
+    sheet.append(COMPLIANCE_HEADERS)
+    for cell in sheet[2]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E79")
+    for row in rows:
+        sheet.append([plain(value) if not isinstance(value, (int, float)) else value for value in row])
+    for column, width in zip("ABCDE", (6, 55, 24, 26, 80)):
+        sheet.column_dimensions[column].width = width
+    for row in sheet.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+    sheet.freeze_panes = "A3"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+# The classifier words a gap as what its sources do not show ("No documented X", "X is not documented in the
+# passages"); the client reads what we build: X.
+_GAP_LEAD = re.compile(
+    r"^(?:no (?:cited )?passage (?:explicitly |clearly )?\w+(?: an?| the)?"
+    r"|no (?:explicit )?(?:documentation|mention) (?:that|of|for|on)"
+    r"|no evidence(?: in the [\w ]+?)? (?:of|about|for|that|on)"
+    r"|no (?:(?:explicit|documented|clear|built[\-\u2011 ]in)\s+)*(?:feature|capability|support|confirmation|"
+    r"blanket statement)(?: in the [\w ]+?)? (?:for|of|on|that|to)"
+    r"|no (?:(?:explicit|documented|clear)\s+)*(?:explicit|documented|clear)"
+    r"|(?:the passages|the odoo documentation|they|it) do(?:es)? not (?:explicitly |clearly )?"
+    r"(?:document|confirm|show|mention|cover|describe)(?: an?| the)?)\s+", re.I)
+_GAP_TAIL = re.compile(
+    r"(?:,?\s+(?:is|are)\s+(?:not\s+(?:fully\s+|explicitly\s+|clearly\s+)?(?:documented|evidenced|specified|"
+    r"confirmed|covered|referenced|shown|mentioned|described)|missing|referenced)\b.*"
+    r"|,\s+not (?:explicitly |clearly )?(?:stated|documented|shown)\b.*"
+    r"|\s+(?:in|from) (?:the )?(?:odoo documentation|(?:supplied |provided |cited )?(?:passages|excerpts?|material))"
+    r"\b.*)$", re.I)
+
+
+def to_build(gaps: Sequence[str]) -> str:
+    """Gaps as what we build, joined: "Mapping to cost centres; QR-code labels for fixed assets."."""
+    parts = []
+    for gap in gaps:
+        text = " ".join(str(gap or "").split()).rstrip(" .;")
+        text = _GAP_TAIL.sub("", _GAP_LEAD.sub("", text)).rstrip(" .;,")
+        text = client_wording(text).rstrip(" .;")
+        if has_words(text):
+            parts.append(text[0].upper() + text[1:])
+    return "; ".join(dict.fromkeys(parts)) + "." if parts else ""
 
 
 def _remark(item: dict) -> str:
@@ -1485,8 +1651,9 @@ def select_hosting(text: str, hosting: str) -> str:
     return "".join(part for part in parts if option(part) in (None, hosting)).strip()
 
 
-def _picture(document, path: Path | bytes | None, caption: str = "") -> None:
-    """A full-width image (diagram), centred. Missing or unreadable files are skipped."""
+def _picture(document, path: Path | bytes | None, caption: str = "", max_height: float | None = None) -> None:
+    """A full-width image (diagram), centred; with `max_height` (inches) a tall one is scaled down to it, so two
+    diagrams share a page. Missing or unreadable files are skipped."""
     if not path or (isinstance(path, Path) and not path.is_file()):
         return
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -1496,11 +1663,20 @@ def _picture(document, path: Path | bytes | None, caption: str = "") -> None:
     width = (section.page_width or Inches(8.5)) - (section.left_margin or 0) - (section.right_margin or 0)
     source = io.BytesIO(path) if isinstance(path, bytes) else str(path)
     try:
-        document.add_picture(source, width=Emu(min(int(width), int(Inches(6.3)))))
+        width = Emu(min(int(width), int(Inches(6.3))))
+        size = {"width": width}
+        if max_height:
+            from docx.image.image import Image
+
+            image = Image.from_blob(path) if isinstance(path, bytes) else Image.from_file(str(path))
+            if image.px_width and width * image.px_height / image.px_width > Inches(max_height):
+                size = {"height": Emu(int(Inches(max_height)))}
+        document.add_picture(source, **size)
     except Exception:  # Not an image python-docx can read.
         return
     document.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
     if caption:
+        document.paragraphs[-1].paragraph_format.keep_with_next = True  # the caption never starts the next page
         paragraph = document.add_paragraph()
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
         run = paragraph.add_run(caption)
@@ -1529,6 +1705,9 @@ def timeline_diagram(milestones: Sequence[dict], weeks: int) -> bytes | None:
                                   for number, row in enumerate(milestones, start=1)], weeks)
     except Exception:  # A diagram must never stop the draft.
         return None
+
+
+DIAGRAM_MAX_HEIGHT = 3.6  # inches: two diagrams and their captions on one A4 or Letter page
 
 
 def architecture_diagram(inputs: DraftInputs) -> bytes | None:
@@ -1683,29 +1862,15 @@ def _render_block(document, block: str, request_id: str, inputs: DraftInputs, le
     if block == "module_scope":
         _module_scope(document, inputs, int(request_id.split(":", 1)[0]), level)
     elif block == "requirement_response":
-        # Internal ids (REQ-012) and page references mean nothing to the client: rows are numbered instead.
-        rows = []
-        for number, item in enumerate(unique_items(inputs.items, inputs.statements), start=1):
-            fit = item_fit(item) or "needs_review"
-            classification = item.get("classification") or {}
-            remark = _remark(item)
-            # A consultant's note is the whole remark; otherwise the gaps say what is built.
-            noted = ((item.get("classification_review") or {}).get("note") or "").strip()
-            if classification.get("gaps") and fit in ("partial", "custom") and not noted:
-                remark += " To build: " + "; ".join(client_wording(gap) for gap in classification["gaps"])
-            apps = ", ".join(app_label(app, inputs.app_names) for app in item_apps(item)) \
-                if item_fit(item) else ""
-            rows.append([number, _restore(requirement_wording(item, inputs.statements), r),
-                         CLIENT_FIT_LABELS.get(fit, fit),
-                         apps, _restore(remark.strip(), r)])
-        _table(document, ["#", "Requirement", "Response", "Odoo apps", "Remarks"], rows)
+        _table(document, COMPLIANCE_HEADERS,
+               compliance_rows(inputs.items, inputs.statements, inputs.replacements, inputs.app_names))
     elif block == "customisations":
         rows = []
         for item in unique_items(inputs.items, inputs.statements):
             fit = item_fit(item)
             if fit not in ("custom", "partial", "third_party"):
                 continue
-            gaps = client_wording("; ".join((item.get("classification") or {}).get("gaps") or [])) or _remark(item)
+            gaps = to_build((item.get("classification") or {}).get("gaps") or []) or _remark(item)
             rows.append([len(rows) + 1, _restore(requirement_wording(item, inputs.statements), r), CLIENT_FIT_LABELS[fit],
                          _restore(gaps, r)])
         if rows:
@@ -1720,6 +1885,16 @@ def _render_block(document, block: str, request_id: str, inputs: DraftInputs, le
                    [[row["label"], row["start_week"], row["weeks"]] for row in inputs.plan])
         else:
             _paragraph(document, PLACEHOLDER.format("project plan (estimate the effort first)"))
+    elif block == "clarifications" and (inputs.summary or {}).get("workshop_clarifications"):
+        # After the requirement workshops every question shows what became of it; none is asked again.
+        outcomes = {"confirmed": "Confirmed: {answer}", "assumed": "Assumed: {assumption}", "open": "Open"}
+        rows = (inputs.summary or {})["workshop_clarifications"]
+        _table(document, ["#", "Topic", "Question", "Outcome"],
+               [[number, _restore(row["topic"], r), _restore(row["question"], r),
+                 _restore(outcomes[row["outcome"]].format(**row)
+                          + (f" {row['assumption']}" if row["outcome"] == "confirmed" and row.get("assumption")
+                             else ""), r)]
+                for number, row in enumerate(rows, start=1)])
     elif block == "clarifications":
         merged = (inputs.summary or {}).get("merged_questions")
         questions = (inputs.summary or {}).get("client_questions") or []
@@ -1772,8 +1947,21 @@ LINE_ITEMS = (
 )
 
 
+def _grouped(amount: float, currency: str) -> str:
+    """1,234,567 — or in Indian grouping for rupees, as the company's proposals write them: 12,34,567."""
+    if (currency or "").strip().upper() not in ("INR", "RS", "RS.", "₹"):
+        return f"{amount:,.0f}"
+    digits = str(abs(round(amount)))
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return ("-" if amount < 0 else "") + ",".join(([head] if head else []) + groups + [tail])
+
+
 def _money(amount: float | None, currency: str, what: str) -> str:
-    return f"{amount:,.0f} {currency}".strip() if amount else PLACEHOLDER.format(what)
+    return f"{_grouped(amount, currency)} {currency}".strip() if amount else PLACEHOLDER.format(what)
 
 
 def _commercial_tables(document, inputs: DraftInputs, per_day: float, level: int = 2) -> None:
@@ -1895,8 +2083,19 @@ def _cover(document, inputs: DraftInputs, subtitle: str) -> None:
                 run.bold = True
 
 
-def _table_of_contents(document) -> None:
-    """A Word table of contents field; Word fills it when the document is opened (updateFields)."""
+TOC_UPDATE_NOTE = ("The table of contents has no page numbers (the PDF renderer is not available here): in Word, "
+                   "right-click it and choose Update Field \u2192 Update entire table before sending.")
+# Width of the page-number placeholder written before the pages are known, so the contents lay out as they will with
+# the real numbers.
+_PAGE_PLACEHOLDER = "000"
+
+
+def _table_of_contents(document):
+    """A Word table of contents field, returned so _fill_table_of_contents can write its entries.
+
+    The field is not marked for updating on open (no updateFields, no dirty flag): a downloaded file opens in
+    Protected View, and when editing is enabled Word updates such fields before it has laid out the pages, so every
+    entry gets page 1. The entries and their page numbers are written into the field's result instead."""
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Pt
@@ -1912,29 +2111,200 @@ def _table_of_contents(document) -> None:
             node.set(qn(name), value)
         return node
 
-    begin = paragraph.add_run()._r
-    begin.append(element("w:fldChar", **{"w:fldCharType": "begin", "w:dirty": "true"}))
+    paragraph.add_run()._r.append(element("w:fldChar", **{"w:fldCharType": "begin"}))
     instruction = paragraph.add_run()._r
     text = element("w:instrText", **{"xml:space": "preserve"})
-    text.text = 'TOC \\o "1-2" \\h \\z \\u'
+    text.text = 'TOC \\o "1-3" \\h \\z \\u'
     instruction.append(text)
     paragraph.add_run()._r.append(element("w:fldChar", **{"w:fldCharType": "separate"}))
-    paragraph.add_run("Open in Word and press F9 (or right-click \u2192 Update Field) to build the table of contents.")
+    paragraph.add_run("Right-click here and choose Update Field to build the table of contents.")
     paragraph.add_run()._r.append(element("w:fldChar", **{"w:fldCharType": "end"}))
-    settings = document.settings.element
-    if settings.find(qn("w:updateFields")) is None:
-        settings.append(element("w:updateFields", **{"w:val": "true"}))
+    return paragraph
 
 
-def _review_page(document, notes: Sequence[str]) -> None:
-    heading = _heading(document, "Internal review notes \u2014 delete this page before sending", 1)
-    heading.paragraph_format.page_break_before = True
-    for note in notes or ["Nothing outstanding."]:
-        _paragraph(document, note, "List Bullet")
+_HEADING_LEVELS = {"Heading 1": 1, "Heading 2": 2, "Heading 3": 3}
+_CHAPTER_NUMBER = re.compile(r"^(\d+)\.\s")
+# "Step 1: Analysis", "Phase 2 ...", "3.1 ..." already carry a number of their own.
+_ALREADY_NUMBERED = re.compile(r"^(?:\d+(?:\.\d+)*[.):]?\s|(?:step|phase|stage)\s+\d+\b)", re.I)
 
 
-def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[str, bytes]:
-    """Return {"proposal": bytes} and, when pricing is separate, {"commercial": bytes}."""
+def _number_headings(document, after, module_titles: Sequence[str] = (),
+                     brief_chapters: set | frozenset = frozenset()) -> list[tuple[int, str, Any]]:
+    """Number each chapter's sub-sections (2.1, 2.2 ...) and return the table-of-contents entries, as in a hand-made
+    proposal: every chapter, its first level of sub-sections, and under "Modules in scope" each module (4.2.1 ...).
+
+    The first level of sub-sections is the shallowest heading level used in the chapter, so a chapter whose
+    sub-sections are written as level-3 headings still lists them. Chapters without a number (annexures) list their
+    sub-sections without one; a heading that already starts with a number or "Step n" keeps its own. Chapters in
+    `brief_chapters` (heading elements) are numbered the same but list only themselves, as the blueprint says."""
+    modules = {_casefold(title) for title in module_titles if title}
+    chapters: list[tuple[Any, list[tuple[Any, int]]]] = []
+    seen = False
+    for paragraph in document.paragraphs:
+        if paragraph._p is after._p:
+            seen = True
+            continue
+        if not seen or paragraph.style is None or not paragraph.text.strip():
+            continue
+        level = _HEADING_LEVELS.get(paragraph.style.name)
+        if level == 1:
+            chapters.append((paragraph, []))
+        elif level and chapters:
+            chapters[-1][1].append((paragraph, level))
+
+    def numbered(paragraph, label: str) -> str:
+        text = paragraph.text.strip()
+        if label and not _ALREADY_NUMBERED.match(text) and paragraph.runs:
+            paragraph.runs[0].text = f"{label} {paragraph.runs[0].text.lstrip()}"
+            return f"{label} {text}"
+        return text
+
+    entries: list[tuple[int, str, Any]] = []
+    for chapter, subsections in chapters:
+        title = chapter.text.strip()
+        entries.append((1, title, chapter))
+        if not subsections:
+            continue
+        number = _CHAPTER_NUMBER.match(title)
+        top = min(level for _paragraph, level in subsections)
+        if any(_ALREADY_NUMBERED.match(paragraph.text.strip()) for paragraph, level in subsections if level == top):
+            number = None  # "Step 1 ... Step 6, Training": the chapter numbers its own sections, or none
+        section = item = 0
+        label = ""
+        for paragraph, level in subsections:
+            if level == top:
+                section, item = section + 1, 0
+                label = f"{number.group(1)}.{section}" if number else ""
+                text = numbered(paragraph, label)
+                if chapter._p not in brief_chapters:
+                    entries.append((2, text, paragraph))
+            elif level == top + 1 and _casefold(paragraph.text) in modules:
+                item += 1
+                text = numbered(paragraph, f"{label}.{item}" if label else "")
+                if chapter._p not in brief_chapters:
+                    entries.append((3, text, paragraph))
+    return entries
+
+
+def _casefold(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
+
+
+def _fill_table_of_contents(document, paragraph, entries: Sequence[tuple[int, str, Any]]) -> list:
+    """Write the entries into the field's result, as Word itself does: each entry links to a hidden bookmark on its
+    heading and ends in a dot leader and a PAGEREF field to that bookmark. The field results start as placeholders;
+    _set_page_numbers writes the pages. The contents read correctly in Protected View and in viewers that never
+    update fields, the entries are clickable, and in Word "Update Field > Update page numbers only" recounts the
+    pages after an edit. Returns (hyperlink, page-number run) per entry."""
+    from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches, Pt
+    from docx.text.paragraph import Paragraph
+
+    if not entries:
+        return []
+    # Take out the placeholder text and the field's end; the end goes after the last entry.
+    end_run = None
+    for run in list(paragraph._p.iterchildren(qn("w:r"))):
+        if run.find(qn("w:t")) is not None:
+            paragraph._p.remove(run)
+        elif any(node.get(qn("w:fldCharType")) == "end" for node in run.iterchildren(qn("w:fldChar"))):
+            end_run = run
+            paragraph._p.remove(run)
+
+    section = document.sections[-1]
+    try:
+        width = section.page_width - section.left_margin - section.right_margin
+    except TypeError:  # a template section without page size or margins
+        width = Inches(6.3)
+
+    def style(target: Paragraph, level: int) -> None:
+        try:
+            target.style = document.styles[f"TOC {level}"]
+        except KeyError:  # The template has no TOC styles; Word adds them when it updates the field.
+            target.paragraph_format.left_indent = Inches(0.25 * (level - 1))
+
+    def node(tag: str, text: str | None = None, **attributes: str):
+        element = OxmlElement(tag)
+        for name, value in attributes.items():
+            element.set(qn(name), value)
+        if text is not None:
+            element.text = text
+        return element
+
+    def run(*children, bold: bool = False):
+        element = OxmlElement("w:r")
+        if bold:
+            properties = OxmlElement("w:rPr")
+            properties.append(OxmlElement("w:b"))
+            element.append(properties)
+        for child in children:
+            element.append(child)
+        return element
+
+    def bookmark(heading, number: int) -> str:
+        name = f"_Toc{90000000 + number}"
+        start = node("w:bookmarkStart", **{"w:id": str(90000 + number), "w:name": name})
+        properties = heading._p.pPr
+        if properties is not None:
+            properties.addnext(start)
+        else:
+            heading._p.insert(0, start)
+        heading._p.append(node("w:bookmarkEnd", **{"w:id": str(90000 + number)}))
+        return name
+
+    links = []
+    current = paragraph
+    for position, (level, text, heading) in enumerate(entries):
+        if position:
+            new_p = OxmlElement("w:p")
+            current._p.addnext(new_p)
+            current = Paragraph(new_p, paragraph._parent)
+        style(current, level)
+        # Compact, as in a hand-made contents page: one line per entry, chapters in bold.
+        layout = current.paragraph_format
+        layout.space_before, layout.space_after, layout.line_spacing = Pt(3 if level == 1 else 0), Pt(1), 1.0
+        layout.left_indent = Inches(0.25 * (level - 1))
+        layout.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+        anchor = bookmark(heading, position)
+        link = node("w:hyperlink", **{"w:anchor": anchor, "w:history": "1"})
+        bold = level == 1
+        number = run(node("w:t", _PAGE_PLACEHOLDER), bold=bold)
+        for child in (run(node("w:t", text, **{"xml:space": "preserve"}), bold=bold), run(node("w:tab"), bold=bold),
+                      run(node("w:fldChar", **{"w:fldCharType": "begin"})),
+                      run(node("w:instrText", f" PAGEREF {anchor} \\h ", **{"xml:space": "preserve"})),
+                      run(node("w:fldChar", **{"w:fldCharType": "separate"})), number,
+                      run(node("w:fldChar", **{"w:fldCharType": "end"}))):
+            link.append(child)
+        current._p.append(link)
+        links.append((link, number))
+    if end_run is not None:
+        current._p.append(end_run)
+    return links
+
+
+def _set_page_numbers(links: Sequence, pages: Sequence[int | None] | None) -> None:
+    """Write the page numbers; an entry whose page is unknown keeps only its text (no leader, no field)."""
+    from docx.oxml.ns import qn
+
+    for position, (link, number) in enumerate(links):
+        page = pages[position] if pages and position < len(pages) else None
+        if page:
+            number.find(qn("w:t")).text = str(page)
+            continue
+        for child in list(link)[1:]:
+            link.remove(child)
+
+
+def build_documents(inputs: DraftInputs, template: Path | None = None,
+                    render_pdf: Any = None) -> dict[str, bytes]:
+    """Return {"proposal": bytes} and, when pricing is separate, {"commercial": bytes}.
+
+    With `render_pdf` (DOCX bytes -> PDF bytes or None) the table of contents gets its page numbers from the rendered
+    layout and the result also holds {"proposal_pdf": bytes}, rendered from the numbered document. Without it, or
+    when rendering fails, the entries have no page numbers. Review notes are not part of the documents: the app shows
+    them next to the download."""
     from docx.enum.text import WD_BREAK
 
     separate = bool(inputs.outline["rules"].get("separate_pricing"))
@@ -1943,11 +2313,12 @@ def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[s
     document = _blank_document(template)
     _cover(document, inputs, inputs.subtitle)
     document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
-    _table_of_contents(document)
+    contents = _table_of_contents(document)
     skipped = omitted_sections(inputs.outline, inputs.written)
     home = diagram_home(inputs.outline)
     renumber = inputs.outline.get("source") in ("default", "company")
     counter = 0
+    brief_chapters: set = set()
     for index, section in enumerate(inputs.outline["sections"]):
         if index in skipped:
             continue
@@ -1957,8 +2328,14 @@ def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[s
             counter += 1
             number = str(counter)
         title = _restore(section["title"], inputs.replacements)
+        if section["blocks"] == ["clarifications"] and (inputs.summary or {}).get("workshop_clarifications"):
+            # After the workshops nothing is requested any more: the annexure lists what became of each question.
+            title = re.sub(r"clarifications requested", "Clarifications and Workshop Outcomes", title, flags=re.I)
         # Each chapter starts on a new page, as in a hand-made proposal.
-        _heading(document, f"{number}. {title}" if number else title, 1).paragraph_format.page_break_before = True
+        chapter = _heading(document, f"{number}. {title}" if number else title, 1)
+        chapter.paragraph_format.page_break_before = True
+        if section.get("toc_sections") is False:
+            brief_chapters.add(chapter._p)
         for block in section["blocks"]:
             if block == "commercials" and separate:
                 _paragraph(document, "Prices are provided in a separate commercial document.")
@@ -1967,14 +2344,33 @@ def build_documents(inputs: DraftInputs, template: Path | None = None) -> dict[s
                 _heading(document, CATALOG[block]["title"], 2)
             _render_block(document, block, f"{index}:{block}", inputs, 2, [section["title"]])
             if home == (index, block):
-                _picture(document, architecture_diagram(inputs), "Solution architecture for this project")
-                _picture(document, integration_diagram(inputs), "Integrations and the data exchanged")
+                # Both diagrams fit on one page.
+                _picture(document, architecture_diagram(inputs), "Solution architecture for this project",
+                         max_height=DIAGRAM_MAX_HEIGHT)
+                _picture(document, integration_diagram(inputs), "Integrations and the data exchanged",
+                         max_height=DIAGRAM_MAX_HEIGHT)
         _picture(document, _asset(inputs, section.get("image") or ""))
         for ref in section.get("refs") or []:
             _paragraph(document, f"{CATALOG[ref['block']]['title']}: see {_restore(ref['see'], inputs.replacements)}.")
-    # Internal notes go last, so the client-facing pages keep the template's first-page layout.
-    _review_page(document, [_restore(note, inputs.replacements) for note in inputs.review_notes])
-    documents = {"proposal": _to_bytes(document)}
+    module_titles = [tidy_title((inputs.app_features.get(module["app"]) or {}).get("title") or module["label"])
+                     for module in inputs.modules or []]
+    entries = _number_headings(document, contents, module_titles, brief_chapters)
+    number_runs = _fill_table_of_contents(document, contents, entries)
+    documents: dict[str, bytes] = {}
+    pdf = render_pdf(_to_bytes(document)) if render_pdf and number_runs else None
+    pages = None
+    if pdf:
+        from api import page_layout
+        pages = page_layout.match_pages([text for _level, text, _heading in entries], page_layout.heading_pages(pdf))
+        if not any(pages):
+            pages = None
+    _set_page_numbers(number_runs, pages)
+    documents["proposal"] = _to_bytes(document)
+    if pages:
+        # Rendered again with the numbers in, so the PDF is exactly the numbered document.
+        final = render_pdf(documents["proposal"])
+        if final:
+            documents["proposal_pdf"] = final
     if separate:
         commercial = _blank_document(template)
         _cover(commercial, inputs, "Commercial proposal")
@@ -2098,6 +2494,9 @@ def excluded_builds(items: Sequence[dict], written: dict[str, dict]) -> list[tup
     return found
 
 
+_CURRENCY_CODE = re.compile(r"\b(INR|EUR|USD|GBP|AED|SAR|QAR|OMR|KWD|BHD|AUD|CAD|SGD|CHF|JPY|ZAR)\b")
+
+
 def review_notes(
     *, outline: dict, items: Sequence[dict], requirements: Sequence[dict], summary: dict | None,
     written: dict[str, dict], library: dict[str, str], settings: dict, licence: dict | None,
@@ -2176,6 +2575,22 @@ def review_notes(
         if not modules:
             notes.append("No modules in scope: approve classification verdicts (or choose modules in the proposal "
                          "settings) to fill the modules chapter.")
+        # Every app tagged on an approved row becomes a module chapter: one tag among several is often incidental.
+        weak = []
+        for module in modules if not settings.get("modules") else ():
+            backing = [item for item in items if item_fit(item) in ESTIMABLE_FITS and module["app"] in item_apps(item)]
+            if len(backing) == 1 and len(item_apps(backing[0])) > 1:
+                weak.append(f"{module['label']} ({backing[0].get('requirement_id')})")
+        unpriced = [module["label"] for module in modules
+                    if settings.get("modules") and not float(module.get("hours") or 0)]
+        if unpriced:
+            notes.append("Modules chosen in the settings with no estimated hours (no approved requirement uses them, "
+                         "so their setup is not in the price): " + ", ".join(unpriced) + ". Approve a requirement "
+                         "for them and estimate it, or remove them from the modules.")
+        if weak:
+            notes.append("Modules that come from one requirement which also names other apps (each adds a chapter "
+                         "and a milestone): " + ", ".join(weak) + ". Check they belong in scope, or choose the "
+                         "modules in the proposal settings.")
     needed = [key for block in LIBRARY_FOR_BLOCK if block in used_blocks for key in LIBRARY_FOR_BLOCK[block]]
     needed += [key for block, key in LIBRARY_EXTRAS.items() if block in used_blocks]
     if "commercials" in used_blocks or rules.get("separate_pricing"):
@@ -2193,6 +2608,17 @@ def review_notes(
             and required.casefold() not in currency.casefold():
         notes.append(f"Currency conflict: the settings price in {currency} but the RFP asks for {required}. "
                      "Change one of them before sending.")
+    priced = currency or required
+    if priced:
+        # Library text (support fees, hourly rates) is copied as written: prices there must match the proposal's.
+        other = {}
+        for key in dict.fromkeys(needed):
+            for code in _CURRENCY_CODE.findall(library.get(key) or ""):
+                if code.casefold() not in priced.casefold():
+                    other.setdefault(code, []).append(LIBRARY_KEYS[key])
+        for code, sections in other.items():
+            notes.append(f"The company library quotes prices in {code} ({', '.join(dict.fromkeys(sections))}) "
+                         f"but this proposal prices in {priced}. Convert them or edit the library before sending.")
     if not settings.get("day_rate"):
         notes.append("No day rate set: service amounts are placeholders.")
     else:

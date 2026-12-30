@@ -15,14 +15,16 @@ from pathlib import Path
 from typing import Literal
 
 import psycopg
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
 from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 from api import (
-    effort_estimate, embeddings, extraction, llm, odoo_catalog, odoo_classify, odoo_search, pdf_template, proposal,
-    requirements_extraction, storage,
+    effort_estimate, embeddings, extraction, llm, odoo_catalog, odoo_classify, odoo_search, page_layout, pdf_template,
+    proposal,
+    requirements_extraction, storage, transcript_intake, workshop_analysis, workshop_answers, workshop_outputs,
+    workshop_review,
 )
 
 
@@ -312,6 +314,12 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
     """Copy approved requirements and pain points into the Odoo comparison layer (approval gate)."""
     if not storage.get_document(document_id):
         raise HTTPException(status_code=404, detail="RFP not found.")
+    return _prepare_comparison(document_id)
+
+
+def _prepare_comparison(document_id: str) -> dict[str, object]:
+    """Build the comparison items from the approved requirements. A requirement changed in a phase-2 workshop is
+    compared with its workshop wording, and items carry the client's approved workshop answers."""
     requirements = storage.list_requirements(document_id)
     comparable = [
         item for item in requirements
@@ -343,9 +351,11 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
             "requirement_id": item["requirement_id"],
             "source_requirement_id": item["requirement_id"],
             "comparison_text": (
-                item["derived_requirement"] if item.get("record_kind") == "pain_point"
-                else statements.get(item["id"], item["requirement_text"])
+                (item.get("workshop_update") or {}).get("text")
+                or (item["derived_requirement"] if item.get("record_kind") == "pain_point"
+                    else statements.get(item["id"], item["requirement_text"]))
             ),
+            "workshop_update": bool((item.get("workshop_update") or {}).get("text")),
             "source_text": item["requirement_text"],
             "comparison_kind": item["record_kind"],
             "requirement_type": item.get("requirement_type"),
@@ -362,10 +372,20 @@ def prepare_comparison_items(document_id: str) -> dict[str, object]:
     # changed, so preparing again after approving more items does not repeat paid work.
     previous = {item["id"]: item for item in storage.list_comparison_items(document_id)}
     carried = ("odoo_evidence", "comparison_status", "fit_status")
+    workshops = bool(storage.get_document(document_id).get("workshop_questions"))
     for index, item in enumerate(output):
         old = previous.get(item["id"])
         if old and odoo_search.rewrite_key(old) == odoo_search.rewrite_key(item):
             output[index] = {**item, **{key: value for key, value in old.items() if key not in item or key in carried}}
+        elif old and workshops:
+            # The workshop changed the wording: remember the fit and hours from before, for the comparison.
+            output[index]["before_workshops"] = before_workshops(old)
+    by_requirement = workshop_review.clarifications_by_requirement(
+        _approved_workshop_answers(storage.get_document(document_id)))
+    for item in output:
+        item.pop("clarifications", None)
+        if by_requirement.get(str(item["requirement_id"])):
+            item["clarifications"] = by_requirement[str(item["requirement_id"])]
     storage.save_comparison_items(document_id, output)
     return {
         "items": output,
@@ -423,12 +443,25 @@ def _search_key(item: dict, countries: list[str]) -> str:
     return f"{odoo_search.rewrite_key(item)}|{','.join(sorted(countries))}"
 
 
-JOB_NAMES = {SEARCH_JOB: "search", CLASSIFY_JOB: "classification", ESTIMATE_JOB: "estimate"}
+WORKSHOP_REFRESH_JOB = "workshop_refresh"
+JOB_NAMES = {SEARCH_JOB: "search", CLASSIFY_JOB: "classification", ESTIMATE_JOB: "estimate",
+             WORKSHOP_REFRESH_JOB: "fit-gap update"}
+
+
+def before_workshops(item: dict) -> dict:
+    """The approved fit and hours of an item as they were before the workshops changed it. Set once: a later
+    re-run keeps the first value, so the comparison is always with the phase-1 decision."""
+    if "before_workshops" in item:
+        return item["before_workshops"]
+    fit = effort_estimate.item_fit(item)
+    estimate_approved = (item.get("estimate_review") or {}).get("status") == "approved" and item.get("estimate")
+    return {"fit": fit, "hours": round(effort_estimate.item_hours(item)[0], 1) if estimate_approved else None,
+            "text": item.get("comparison_text", "")}
 
 
 def _ensure_no_other_job(document_id: str, kind: str) -> None:
     """Search, classification and estimation all rewrite comparison items, so never run them together."""
-    for other in (SEARCH_JOB, CLASSIFY_JOB, ESTIMATE_JOB):
+    for other in (SEARCH_JOB, CLASSIFY_JOB, ESTIMATE_JOB, WORKSHOP_REFRESH_JOB):
         job = storage.latest_job(document_id, other) if other != kind else None
         if job and job["status"] in ("queued", "running"):
             raise HTTPException(status_code=409, detail=f"Wait for the running {JOB_NAMES[other]} job to finish.")
@@ -553,6 +586,7 @@ def run_classify_job(job_id: str, document_id: str, all_items: bool = False) -> 
             )
         ]
         storage.update_job(job_id, total=len(items), message=f"Classifying {len(items)} item(s)")
+        workshops = bool(storage.get_document(document_id).get("workshop_questions"))
         done = 0
 
         def save_batch(batch: list[tuple[dict, dict]]) -> None:
@@ -562,6 +596,7 @@ def run_classify_job(job_id: str, document_id: str, all_items: bool = False) -> 
                 classification["classified_at"] = datetime.now(timezone.utc).isoformat()
                 # A new verdict needs a new consultant decision.
                 updated.append({
+                    **({"before_workshops": before_workshops(item)} if workshops else {}),
                     **item,
                     "classification": classification,
                     "classification_review": {"status": "pending_review", "fit": classification["fit"], "note": ""},
@@ -680,12 +715,25 @@ def _estimate_settings(record: dict[str, object]) -> dict:
 
 
 def _context_lines(document_id: str) -> list[str]:
-    """Project facts and requested services from the RFP (redacted wording), unless rejected."""
+    """Project facts and requested services from the RFP (redacted wording), unless rejected, plus the client's
+    approved workshop answers about an app or the project as a whole."""
     return [
         item["requirement_text"] for item in storage.list_requirements(document_id)
         if item.get("record_kind") in ("project_context", "service_requirement")
         and item.get("review_status") != "rejected"
-    ]
+    ] + workshop_review.project_context_lines(_approved_workshop_answers(storage.get_document(document_id)))
+
+
+def _workshop_review(record: dict) -> dict:
+    return {"answers": {}, "changes": {}, "conflicts": {}, **(record.get("workshop_review") or {})}
+
+
+def _approved_workshop_answers(record: dict | None) -> list[dict]:
+    """The consultant's approved answers and assumptions for the frozen questions (empty before phase 2)."""
+    frozen = (record or {}).get("workshop_questions")
+    if not frozen:
+        return []
+    return workshop_review.approved_answers(frozen["questions"], _workshop_review(record)["answers"])
 
 
 def _app_sections() -> dict[str, str]:
@@ -708,8 +756,11 @@ def _app_names() -> dict[str, str]:
 
 
 def _refresh_client_questions(document_id: str, api_key: str, model: str, force: bool = False) -> dict | None:
-    """Merge the estimate's client questions by topic when they changed since the last merge (or when forced)."""
+    """Merge the estimate's client questions by topic when they changed since the last merge (or when forced).
+    Once phase 2 froze the questions sent to the client, the list is final and is never rebuilt."""
     record = storage.get_document(document_id)
+    if record.get("workshop_questions"):
+        return None
     summary = _estimate_summary(record, storage.list_comparison_items(document_id))
     raw = (summary or {}).get("client_questions") or []
     key = effort_estimate.questions_key(raw)
@@ -758,16 +809,19 @@ def run_estimate_job(job_id: str, document_id: str, all_items: bool = False, par
                 estimate["estimated_at"] = datetime.now(timezone.utc).isoformat()
                 estimate["references"] = [ref["id"] for ref in references.get(item["id"], [])]
                 # A new estimate needs a new consultant decision before it calibrates anything.
-                updated.append({**item, "estimate": estimate,
+                updated.append({**({"before_workshops": before_workshops(item)} if workshops else {}),
+                                **item, "estimate": estimate,
                                 "estimate_review": {"status": "pending_review", "hours": None, "note": ""}})
             storage.save_comparison_results(document_id, updated)
             storage.delete_effort_history([item["id"] for item, _ in batch])
             done += len(batch)
             storage.update_job(job_id, progress=done, message=f"Estimated {done} of {len(items)} item(s)")
 
+        ask_questions = not storage.get_document(document_id).get("workshop_questions")
+        workshops = not ask_questions
         results = effort_estimate.estimate_items(
             items, context_lines=context, references=references,
-            api_key=api_key, model=model, version=version, on_batch=save_batch,
+            api_key=api_key, model=model, version=version, on_batch=save_batch, ask_questions=ask_questions,
         ) if items else []
 
         usage = effort_estimate.app_usage(storage.list_comparison_items(document_id))
@@ -784,7 +838,7 @@ def run_estimate_job(job_id: str, document_id: str, all_items: bool = False, par
                 storage.update_job(job_id, message=f"Estimating base setup of {len(todo)} app(s)")
                 apps = effort_estimate.estimate_app_setup(
                     usage, context_lines=context, api_key=api_key, model=model, version=version,
-                    sections=_app_sections(), only=todo,
+                    sections=_app_sections(), only=todo, ask_questions=ask_questions,
                 )
                 if not redo_all:
                     apps = {**(setup.get("apps") or {}), **apps}
@@ -1016,6 +1070,16 @@ def _estimate_summary(record: dict, items: list[dict]) -> dict | None:
         return None
     setup = record.get("app_setup_estimate") or {}
     summary = effort_estimate.summarize(items, setup.get("apps") or {}, _estimate_settings(record))
+    frozen = record.get("workshop_questions")
+    if frozen:
+        # Phase 2: the questions sent to the client are final; the proposal shows what became of each.
+        summary["merged_questions"] = frozen["questions"]
+        summary["merged_questions_stale"] = False
+        summary["questions_frozen"] = True
+        answers = _workshop_review(record)["answers"]
+        if any(decision.get("status") == "approved" for decision in answers.values()):
+            summary["workshop_clarifications"] = workshop_review.proposal_clarifications(frozen["questions"], answers)
+        return summary
     stored = record.get("client_questions") or {}
     current = bool(stored) and stored.get("key") == effort_estimate.questions_key(summary["client_questions"])
     summary["merged_questions"] = stored.get("questions") if current else None
@@ -1030,7 +1094,7 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
         record = storage.get_document(document_id)
         requirements = storage.list_requirements(document_id)
         items = storage.list_comparison_items(document_id)
-        replacements = storage.get_extraction_metadata(document_id).get("redaction_map") or {}
+        replacements = _all_placeholders(document_id)
         library = storage.get_library()
         settings = _proposal_settings(record, requirements, replacements)
         state = record.get("proposal_state") or {}
@@ -1134,16 +1198,20 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
             modules=modules, app_features=app_features, assets_dir=DEFAULTS_DIR, app_names=names,
             statements=requirements_extraction.list_statements(requirements),
         )
-        documents = proposal.build_documents(draft, _template()[0])
+        storage.update_job(job_id, progress=len(pending) + 1,
+                           message="Building the documents and laying out the pages for the table of contents")
+        documents = proposal.build_documents(draft, _template()[0], render_pdf=page_layout.to_pdf)
+        if "proposal_pdf" not in documents:
+            notes.append(proposal.TOC_UPDATE_NOTE)
         folder = PROPOSAL_DIR / document_id
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         files = {}
         for kind, content in documents.items():
-            name = f"{kind}_{stamp}.docx"
+            name = f"{kind.removesuffix('_pdf')}_{stamp}.{'pdf' if kind.endswith('_pdf') else 'docx'}"
             (folder / name).write_bytes(content)
             files[kind] = name
-        for old_file in folder.glob("*.docx"):
+        for old_file in [*folder.glob("*.docx"), *folder.glob("*.pdf")]:
             if old_file.name not in files.values():
                 old_file.unlink()
         storage.set_proposal_state(document_id, {
@@ -1184,7 +1252,7 @@ def read_proposal(document_id: str) -> dict[str, object]:
     if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
     requirements = storage.list_requirements(document_id)
-    replacements = storage.get_extraction_metadata(document_id).get("redaction_map") or {}
+    replacements = _all_placeholders(document_id)
     state = record.get("proposal_state") or {}
     written = {
         key: {"text": requirements_extraction.restore_redactions(value.get("text"), replacements),
@@ -1195,7 +1263,7 @@ def read_proposal(document_id: str) -> dict[str, object]:
         "settings": _proposal_settings(record, requirements, replacements),
         "outline": state.get("outline"),
         "written": written,
-        "notes": state.get("notes") or [],
+        "notes": [requirements_extraction.restore_redactions(note, replacements) for note in state.get("notes") or []],
         "files": state.get("files") or {},
         "generated_at": state.get("generated_at"),
         "template": _template()[1],
@@ -1225,7 +1293,8 @@ def _app_options() -> list[str]:
 
 
 @app.get("/api/rfps/{document_id}/proposal/file")
-def download_proposal(document_id: str, kind: Literal["proposal", "commercial"] = "proposal") -> FileResponse:
+def download_proposal(document_id: str,
+                      kind: Literal["proposal", "commercial", "proposal_pdf"] = "proposal") -> FileResponse:
     record = storage.get_document(document_id)
     if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
@@ -1235,6 +1304,8 @@ def download_proposal(document_id: str, kind: Literal["proposal", "commercial"] 
     if not path or path.parent != folder or not path.is_file():
         raise HTTPException(status_code=404, detail="No draft of this document yet.")
     stem = Path(record["original_name"]).stem
+    if kind == "proposal_pdf":
+        return FileResponse(path, filename=f"Proposal - {stem}.pdf", media_type="application/pdf")
     return FileResponse(
         path, filename=f"{kind.capitalize()} - {stem}.docx",
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1553,3 +1624,1011 @@ def download_original(document_id: str) -> FileResponse:
         else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     )
     return FileResponse(path, media_type=media_type, filename=record["original_name"])
+
+
+# --- Phase 2: client workshop transcripts ---
+
+class TranscriptApproval(BaseModel):
+    approved_text: str = Field(min_length=1, max_length=2_000_000)
+    # Terms the consultant chose not to mask; must match the preview that was approved.
+    keep_terms: list[str] = Field(default_factory=list, max_length=500)
+
+
+def _transcript_or_404(document_id: str, transcript_id: str) -> dict:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    transcript = storage.get_transcript(document_id, transcript_id)
+    if not transcript:
+        raise HTTPException(status_code=404, detail="Transcript not found.")
+    return transcript
+
+
+def _known_placeholders(document_id: str, exclude_transcript: str | None = None) -> dict[str, str]:
+    """Placeholders already used for this RFP: the RFP's own, then its other approved transcripts'."""
+    known = dict(storage.get_extraction_metadata(document_id).get("redaction_map") or {})
+    for transcript in storage.approved_transcripts(document_id):
+        if transcript["id"] != exclude_transcript:
+            for placeholder, original in (transcript.get("redaction_map") or {}).items():
+                known.setdefault(placeholder, original)
+    return known
+
+
+def _all_placeholders(document_id: str) -> dict[str, str]:
+    """Every placeholder of the RFP and its approved transcripts (one numbering), to restore names locally."""
+    return _known_placeholders(document_id)
+
+
+def redact_transcript(transcript: dict, keep_terms: list[str] | None = None) -> requirements_extraction.RedactionResult:
+    try:
+        return transcript_intake.redact_transcript(
+            transcript["segments"], reference_vocabulary(), keep_terms or [],
+            known=_known_placeholders(str(transcript["rfp_id"]), exclude_transcript=str(transcript["id"])))
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail=f"Local redaction is unavailable: {error}") from error
+
+
+@app.post("/api/rfps/{document_id}/transcripts", status_code=201)
+async def upload_transcript(
+    document_id: str,
+    file: UploadFile = File(...),
+    title: str = Form(default="", max_length=300),
+    meeting_date: str = Form(default=""),
+) -> dict[str, object]:
+    """Parse a workshop transcript (TXT, VTT, SRT, DOCX or PDF) into speaker segments. Audio is not accepted."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    extension = Path(file.filename or "").suffix.lower().lstrip(".")
+    if extension not in transcript_intake.TRANSCRIPT_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Choose a TXT, VTT, SRT, DOCX or PDF transcript.")
+    try:
+        date_value = datetime.strptime(meeting_date.strip(), "%Y-%m-%d").date() if meeting_date.strip() else None
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="Give the meeting date as YYYY-MM-DD.") from error
+
+    file_bytes = await file.read(MAX_FILE_BYTES + 1)
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="This file is empty.")
+    if len(file_bytes) > MAX_FILE_BYTES:
+        raise HTTPException(status_code=413, detail=f"This file exceeds the {MAX_FILE_MB} MB upload limit.")
+    try:
+        segments = transcript_intake.parse_transcript(file_bytes, extension)
+    except Exception as error:
+        # Parser libraries raise different exceptions for damaged, encrypted and invalid files.
+        raise HTTPException(status_code=422, detail=str(error) or "The transcript could not be read.") from error
+
+    transcript_id = uuid.uuid4().hex
+    original_name = Path(file.filename or f"transcript.{extension}").name
+    storage_key = storage.transcript_storage_key(transcript_id, original_name, extension)
+    path = storage.DATA_DIR / storage_key
+    speakers = transcript_intake.speaker_summary(segments)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_bytes(file_bytes)
+    os.replace(temporary_path, path)
+    try:
+        result = storage.insert_transcript({
+            "id": transcript_id, "rfp_id": document_id, "original_name": original_name, "extension": extension,
+            "size_bytes": len(file_bytes), "sha256": hashlib.sha256(file_bytes).hexdigest(),
+            "uploaded_at": datetime.now(timezone.utc), "storage_key": storage_key, "title": title.strip(),
+            "meeting_date": date_value, "segments": segments, "speakers": speakers,
+        })
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    if not result["created"]:
+        path.unlink(missing_ok=True)
+    return {
+        "id": result["id"],
+        "created": result["created"],
+        "original_name": original_name,
+        "segment_count": len(segments),
+        "speakers": speakers,
+        "has_timestamps": any(segment.get("time") for segment in segments),
+    }
+
+
+@app.get("/api/rfps/{document_id}/transcripts")
+def list_transcripts(document_id: str) -> list[dict[str, object]]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    return storage.list_transcripts(document_id)
+
+
+@app.get("/api/rfps/{document_id}/transcripts/{transcript_id}")
+def read_transcript(document_id: str, transcript_id: str) -> dict[str, object]:
+    """The parsed transcript with original wording (for the local UI only) and, once approved, the redacted text."""
+    transcript = _transcript_or_404(document_id, transcript_id)
+    return {key: transcript[key] for key in (
+        "id", "original_name", "extension", "uploaded_at", "title", "meeting_date", "segments", "speakers",
+        "status", "approved_segments", "keep_terms", "approved_at",
+    )}
+
+
+@app.get("/api/rfps/{document_id}/transcripts/{transcript_id}/redacted-preview")
+def redacted_transcript_preview(
+    document_id: str, transcript_id: str, keep: list[str] = Query(default_factory=list)
+) -> dict[str, object]:
+    transcript = _transcript_or_404(document_id, transcript_id)
+    redaction = redact_transcript(transcript, keep)
+    return {
+        "redacted_text": redaction.text,
+        "source_blocks": len(redaction.blocks),
+        # Shown only in the local UI so the consultant can check what is masked and what is kept.
+        "redactions": [
+            {"placeholder": placeholder, "original": original}
+            for placeholder, original in redaction.replacements.items()
+        ],
+        "kept_terms": redaction.kept_terms,
+    }
+
+
+@app.post("/api/rfps/{document_id}/transcripts/{transcript_id}/approve")
+def approve_transcript(document_id: str, transcript_id: str, request: TranscriptApproval) -> dict[str, object]:
+    """Store the consultant's edited redacted text: only this text is used by the later LLM steps."""
+    transcript = _transcript_or_404(document_id, transcript_id)
+    redaction = redact_transcript(transcript, request.keep_terms)
+    try:
+        segments = transcript_intake.approved_segments(request.approved_text, redaction, transcript["segments"])
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    storage.approve_transcript(transcript_id, segments, redaction.replacements, request.keep_terms)
+    return {"approved": True, "segment_count": len(segments)}
+
+
+@app.delete("/api/rfps/{document_id}/transcripts/{transcript_id}")
+def delete_transcript(document_id: str, transcript_id: str) -> dict[str, bool]:
+    _transcript_or_404(document_id, transcript_id)
+    storage_key = storage.delete_transcript(document_id, transcript_id)
+    if storage_key:
+        path = (storage.DATA_DIR / storage_key).resolve()
+        if path.parent == storage.TRANSCRIPT_DIR.resolve():
+            path.unlink(missing_ok=True)
+    return {"deleted": True}
+
+
+# --- Phase 2, step A: answers to the client questions ---
+
+WORKSHOP_ANSWERS_JOB = "workshop_answers"
+
+
+def _candidate_questions(record: dict) -> tuple[list[dict], str]:
+    """The client questions phase 1 produced: the merged list while it is current, otherwise every question."""
+    summary = _estimate_summary(record, storage.list_comparison_items(str(record["id"])))
+    if not summary:
+        return [], "none"
+    merged = summary.get("merged_questions")
+    questions = workshop_answers.snapshot_questions(merged, summary.get("client_questions") or [])
+    return questions, "merged" if merged else "unmerged"
+
+
+def _frozen_questions(document_id: str, create: bool = False) -> dict | None:
+    """The questions as sent to the client, frozen with ids the first time a transcript is processed."""
+    record = storage.get_document(document_id)
+    frozen = record.get("workshop_questions")
+    if frozen or not create:
+        return frozen
+    questions, source = _candidate_questions(record)
+    if not questions:
+        return None
+    frozen = {"questions": questions, "source": source, "frozen_at": datetime.now(timezone.utc).isoformat()}
+    storage.set_workshop_questions(document_id, frozen)
+    return frozen
+
+
+def run_workshop_answers_job(job_id: str, document_id: str, transcript_id: str) -> None:
+    """Background job: find the client's answers to the frozen questions in one approved transcript."""
+    try:
+        storage.update_job(job_id, status="running", message="Reading the transcript")
+        transcript = storage.get_transcript(document_id, transcript_id)
+        questions = (_frozen_questions(document_id) or {}).get("questions") or []
+        segments = transcript.get("approved_segments") or []
+        total = len(workshop_answers.plan_batches(questions, segments))
+        storage.update_job(job_id, total=total, message=f"Matching answers ({total} request(s))")
+
+        def progress(done: int, count: int) -> None:
+            storage.update_job(job_id, progress=done, message=f"Read {done} of {count} part(s) of the transcript")
+
+        model = llm.model_name()
+        result = workshop_answers.match_answers(questions, segments, api_key=llm.api_key(), model=model,
+                                                progress=progress)
+        storage.save_workshop_answers(document_id, transcript_id, {
+            **result, "key": workshop_answers.results_key(questions, segments), "model": model,
+            "processed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        notes = []
+        if result["failed_requests"]:
+            notes.append(f"{result['failed_requests']} part(s) of the transcript got no valid answer from the model; "
+                         "run it again to retry them.")
+        notes.extend(_refresh_conflicts_safely(document_id, model))
+        storage.update_job(
+            job_id, status="succeeded", progress=total, message="Answers matched",
+            result={"transcript_id": transcript_id, **result["counts"], "set_aside": len(result["set_aside"]),
+                    "notes": notes},
+        )
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Workshop answers job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "matching workshop answers"))
+
+
+@app.post("/api/rfps/{document_id}/transcripts/{transcript_id}/answers", status_code=202)
+def find_workshop_answers(document_id: str, transcript_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+    """Start (or return the running) answer matching for one approved transcript."""
+    transcript = _transcript_or_404(document_id, transcript_id)
+    if transcript["status"] != "approved":
+        raise HTTPException(status_code=409, detail="Approve the redacted transcript first.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured() + " Then recreate the API container.")
+    if not _frozen_questions(document_id, create=True):
+        raise HTTPException(status_code=422, detail="There are no client questions yet. Run the phase-1 estimate: it "
+                                                    "writes the questions for the client.")
+    job, created = storage.start_job(document_id, WORKSHOP_ANSWERS_JOB, 0)
+    if created:
+        background_tasks.add_task(run_workshop_answers_job, str(job["id"]), document_id, transcript_id)
+    return {**_job_public(job), "created": created}
+
+
+# --- Phase 2: combined answers and the consultant's review (step 3) --------------------------------------------
+
+WORKSHOP_ANALYSIS_JOB = "workshop_analysis"
+USER_STORIES_JOB = "user_stories"
+DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _restore(text: str | None, replacements: dict[str, str]) -> str:
+    return requirements_extraction.restore_redactions(text, replacements) or ""
+
+
+def _mask_known(text: str, replacements: dict[str, str]) -> str:
+    """Put the placeholders back for names the consultant typed or kept from the restored view, so the stored text
+    (which reaches the AI provider in later prompts) stays redacted. Longest names first."""
+    for placeholder, original in sorted(replacements.items(), key=lambda pair: -len(pair[1] or "")):
+        if original and len(original) > 1:
+            text = re.sub(rf"(?<!\w){re.escape(original)}(?!\w)", lambda _match: placeholder, text)
+    return text
+
+
+def _local_quote(quote: dict, replacements: dict[str, str]) -> dict:
+    return {**quote, "local_quote": _restore(quote.get("quote"), replacements),
+            "local_speaker": _restore(quote.get("speaker"), replacements)}
+
+
+def _transcript_title(transcript: dict) -> str:
+    return transcript.get("title") or transcript.get("original_name") or "Workshop"
+
+
+def _workshop_view(document_id: str) -> dict:
+    """The frozen questions with the best answer across every processed transcript (local names added)."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    frozen = record.get("workshop_questions")
+    replacements = _all_placeholders(document_id)
+    approved = storage.approved_transcripts(document_id)
+    results = storage.list_workshop_results(document_id)
+    if frozen:
+        questions = frozen["questions"]
+    else:
+        questions, _source = _candidate_questions(record)
+    transcripts, by_question = [], {}
+    for order, transcript in enumerate(approved, 1):
+        tid = str(transcript["id"])
+        stored = (results.get(tid) or {}).get("answers") or {}
+        segments = transcript.get("approved_segments") or []
+        processed = bool(stored)
+        stale = processed and stored.get("key") != workshop_answers.results_key(questions, segments)
+        transcripts.append({
+            "id": tid, "title": _transcript_title(transcript), "order": order,
+            "meeting_date": str(transcript["meeting_date"]) if transcript.get("meeting_date") else None,
+            "processed": processed, "stale": stale, "processed_at": stored.get("processed_at"),
+            "counts": stored.get("counts") or {},
+            "set_aside": [{**row, "local_answer": _restore(row.get("answer"), replacements),
+                           "quotes": [_local_quote(q, replacements) for q in row.get("quotes") or []]}
+                          for row in stored.get("set_aside") or []],
+        })
+        for row in stored.get("answers") or []:
+            if row["status"] == workshop_answers.NOT_DISCUSSED:
+                continue
+            by_question.setdefault(row["question_id"], []).append({
+                "transcript_id": tid, "transcript": transcripts[-1]["title"], "order": order,
+                "status": row["status"], "answer": row["answer"], "open": row.get("open") or "",
+                "local_answer": _restore(row["answer"], replacements),
+                "local_open": _restore(row.get("open"), replacements),
+                "quotes": [_local_quote(q, replacements) for q in row.get("quotes") or []],
+                "mentions": len(row.get("mentions") or []) or 1,
+            })
+    rows = []
+    for question in questions:
+        sources = by_question.get(question["id"], [])
+        best = max(range(len(sources)), default=None,
+                   key=lambda i: (workshop_answers.STATUS_RANK[sources[i]["status"]], sources[i]["order"]))
+        chosen = sources[best] if best is not None else {}
+        rows.append({
+            "question_id": question["id"], "topic": question.get("topic") or "General",
+            "question": question["question"], "local_question": _restore(question["question"], replacements),
+            "about": list(question.get("about") or []),
+            "status": chosen.get("status", workshop_answers.NOT_DISCUSSED),
+            "answer": chosen.get("answer", ""), "open": chosen.get("open", ""),
+            "local_answer": chosen.get("local_answer", ""), "local_open": chosen.get("local_open", ""),
+            "sources": sources, "best_source": best,
+        })
+    return {"record": record, "frozen": bool(frozen), "frozen_at": (frozen or {}).get("frozen_at"),
+            "source": (frozen or {}).get("source"), "questions": rows, "transcripts": transcripts,
+            "replacements": replacements, "approved": approved, "results": results}
+
+
+@app.get("/api/rfps/{document_id}/workshop-answers")
+def get_workshop_answers(document_id: str) -> dict[str, object]:
+    """Every frozen question with its best answer, the consultant's review and the suggestion (local names added)."""
+    view = _workshop_view(document_id)
+    replacements = view["replacements"]
+    rows = workshop_review.answer_review_rows(view["questions"], _workshop_review(view["record"])["answers"])
+    for row in rows:
+        for part in (row["review"], row["suggestion"]):
+            part["local_answer"] = _restore(part.get("answer"), replacements)
+            part["local_assumption"] = _restore(part.get("assumption"), replacements)
+    reviewed = {status: sum(row["review"]["status"] == status for row in rows)
+                for status in workshop_review.REVIEW_STATUSES}
+    return {"frozen": view["frozen"], "frozen_at": view["frozen_at"], "source": view["source"], "questions": rows,
+            "counts": workshop_answers.status_counts(view["questions"]), "reviewed": reviewed,
+            "transcripts": view["transcripts"]}
+
+
+class AnswerReviewUpdate(BaseModel):
+    question_id: str = Field(max_length=20)
+    status: Literal["pending", "approved", "rejected"]
+    answer: str = Field(default="", max_length=4_000)
+    assumption: str = Field(default="", max_length=4_000)
+
+
+class AnswerReviewRequest(BaseModel):
+    updates: list[AnswerReviewUpdate] = Field(max_length=500)
+
+
+def _apply_clarifications(document_id: str) -> int:
+    """Attach the approved answers to the comparison items they concern; their classification and estimate keys
+    change, so those items show as out of date and the next run redoes exactly them."""
+    by_requirement = workshop_review.clarifications_by_requirement(
+        _approved_workshop_answers(storage.get_document(document_id)))
+    changed = workshop_review.with_clarifications(storage.list_comparison_items(document_id), by_requirement)
+    return storage.save_comparison_results(document_id, changed) if changed else 0
+
+
+@app.put("/api/rfps/{document_id}/workshop-answers/review")
+def review_workshop_answers(document_id: str, request: AnswerReviewRequest) -> dict[str, object]:
+    """Save the consultant's answers and assumptions, then attach the approved ones to the requirements."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not record.get("workshop_questions"):
+        raise HTTPException(status_code=409, detail="Match the answers of a transcript first.")
+    _ensure_no_other_job(document_id, "")
+    view = _workshop_view(document_id)
+    replacements = view["replacements"]
+    review = _workshop_review(record)
+    updates = [{**update.model_dump(), "answer": _mask_known(update.answer, replacements),
+                "assumption": _mask_known(update.assumption, replacements)} for update in request.updates]
+    try:
+        review["answers"] = workshop_review.save_answer_reviews(review["answers"], updates, view["questions"])
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    storage.set_workshop_review(document_id, review)
+    updated = _apply_clarifications(document_id)
+    return {"saved": len(updates), "items_updated": updated}
+
+
+# --- Phase 2: requirement changes and summary (step 4) ---------------------------------------------------------
+
+def _analysis_requirements(document_id: str) -> list[dict]:
+    """The requirements a workshop statement can confirm, change or remove."""
+    return [record for record in storage.list_requirements(document_id)
+            if record.get("record_kind") in ("requirement", "pain_point") and record.get("review_status") != "rejected"]
+
+
+def _segments_key(segments: list[dict]) -> str:
+    return workshop_answers.results_key([], segments)
+
+
+def run_workshop_analysis_job(job_id: str, document_id: str, transcript_id: str) -> None:
+    """Background job: requirement changes and the workshop summary for one approved transcript."""
+    try:
+        storage.update_job(job_id, status="running", message="Reading the transcript")
+        transcript = storage.get_transcript(document_id, transcript_id)
+        segments = transcript.get("approved_segments") or []
+        requirements = _analysis_requirements(document_id)
+        total = len(workshop_analysis.plan_chunks(segments)) + 1
+        storage.update_job(job_id, total=total, message=f"Reading {total - 1} part(s) of the transcript")
+
+        def progress(done: int, count: int) -> None:
+            storage.update_job(job_id, progress=done, message=f"Read {done} of {count} part(s); then matching "
+                                                              "statements to the requirements")
+
+        model = llm.model_name()
+        result = workshop_analysis.analyse_transcript(segments, requirements, api_key=llm.api_key(), model=model,
+                                                      progress=progress)
+        storage.save_workshop_analysis(document_id, transcript_id, {
+            **result, "key": workshop_analysis.analysis_key(segments, requirements),
+            "segments_key": _segments_key(segments), "model": model,
+            "processed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        notes = []
+        if result["failed_requests"]:
+            notes.append(f"{result['failed_requests']} request(s) got no valid answer from the model; run it again "
+                         "to retry them.")
+        notes.extend(_refresh_conflicts_safely(document_id, model))
+        storage.update_job(job_id, status="succeeded", progress=total, message="Workshop analysed",
+                           result={"transcript_id": transcript_id, **result["counts"],
+                                   "statements": result["statements"], "notes": notes})
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Workshop analysis job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "analysing the workshop"))
+
+
+@app.post("/api/rfps/{document_id}/transcripts/{transcript_id}/analysis", status_code=202)
+def analyse_workshop(document_id: str, transcript_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+    """Start (or return the running) requirement analysis and summary for one approved transcript."""
+    transcript = _transcript_or_404(document_id, transcript_id)
+    if transcript["status"] != "approved":
+        raise HTTPException(status_code=409, detail="Approve the redacted transcript first.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured() + " Then recreate the API container.")
+    if not _analysis_requirements(document_id):
+        raise HTTPException(status_code=422, detail="There are no requirements to compare the workshop with.")
+    job, created = storage.start_job(document_id, WORKSHOP_ANALYSIS_JOB, 0)
+    if created:
+        background_tasks.add_task(run_workshop_analysis_job, str(job["id"]), document_id, transcript_id)
+    return {**_job_public(job), "created": created}
+
+
+def _finding_fingerprint(finding: dict) -> list:
+    return [finding["type"], finding.get("requirement_id"), finding.get("proposed_text", "")]
+
+
+def _local_summary(summary: list[dict], replacements: dict[str, str]) -> list[dict]:
+    return [{**topic, **{kind: [{**note, "text": _restore(note["text"], replacements)}
+                                for note in topic.get(kind) or []] for kind in workshop_analysis.NOTE_KINDS}}
+            for topic in summary]
+
+
+def _changes_view(document_id: str, view: dict | None = None) -> dict:
+    """Findings of every analysed transcript with the consultant's decisions, and the workshop summaries."""
+    view = view or _workshop_view(document_id)
+    replacements = view["replacements"]
+    stored = _workshop_review(view["record"])["changes"]
+    requirements = _analysis_requirements(document_id)
+    transcripts, findings = [], []
+    for order, transcript in enumerate(view["approved"], 1):
+        tid = str(transcript["id"])
+        analysis = (view["results"].get(tid) or {}).get("analysis") or {}
+        segments = transcript.get("approved_segments") or []
+        title = _transcript_title(transcript)
+        transcripts.append({
+            "id": tid, "title": title, "order": order,
+            "meeting_date": str(transcript["meeting_date"]) if transcript.get("meeting_date") else None,
+            "segments": len(segments), "analysed": bool(analysis), "processed_at": analysis.get("processed_at"),
+            "stale": bool(analysis) and analysis.get("segments_key") != _segments_key(segments),
+            "requirements_changed": bool(analysis) and analysis.get("key") != workshop_analysis.analysis_key(
+                segments, requirements),
+            "counts": analysis.get("counts") or {}, "statements": analysis.get("statements", 0),
+            "summary": _local_summary(analysis.get("summary") or [], replacements),
+        })
+        for finding in analysis.get("findings") or []:
+            findings.append({
+                **finding, "id": f"{tid}:{finding['id']}", "label": f"W{order}·{finding['id']}",
+                "transcript_id": tid, "transcript": title,
+                "local": {field: _restore(finding.get(field), replacements)
+                          for field in ("requirement_text", "rfp_says", "workshop_says", "proposed_text")},
+                "quotes": [_local_quote(quote, replacements) for quote in finding.get("quotes") or []],
+            })
+    valid = {}
+    for finding in findings:
+        decision = stored.get(finding["id"])
+        if decision and (decision.get("applied") or decision.get("finding") in (None, _finding_fingerprint(finding))):
+            valid[finding["id"]] = decision
+    rows = workshop_review.change_review_rows(findings, valid)
+    for row in rows:
+        row["review"]["local_text"] = _restore(row["review"]["text"], replacements)
+    return {"transcripts": transcripts, "findings": rows}
+
+
+@app.get("/api/rfps/{document_id}/workshop-changes")
+def get_workshop_changes(document_id: str) -> dict[str, object]:
+    view = _changes_view(document_id)
+    counts = {kind: sum(row["type"] == kind for row in view["findings"]) for kind in workshop_analysis.FINDING_TYPES}
+    return {**view, "counts": counts}
+
+
+class ChangeReviewUpdate(BaseModel):
+    id: str = Field(max_length=80)
+    status: Literal["pending", "approved", "rejected"]
+    text: str = Field(default="", max_length=4_000)
+
+
+class ChangeReviewRequest(BaseModel):
+    updates: list[ChangeReviewUpdate] = Field(max_length=500)
+
+
+@app.put("/api/rfps/{document_id}/workshop-changes/review")
+def review_workshop_changes(document_id: str, request: ChangeReviewRequest) -> dict[str, object]:
+    """Save the decisions on requirement findings and apply the accepted ones to the requirements once:
+    a change sets the workshop wording, a removal rejects the requirement, a new need is added (approved)."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_other_job(document_id, "")
+    view = _workshop_view(document_id)
+    replacements = view["replacements"]
+    findings = {row["id"]: row for row in _changes_view(document_id, view)["findings"]}
+    review = _workshop_review(record)
+    for update in request.updates:
+        finding = findings.get(update.id)
+        if not finding:
+            raise HTTPException(status_code=422, detail=f"{update.id} is not a current finding.")
+        if finding["review"]["applied"]:
+            continue  # Applied once; the requirement itself is edited in phase 1 from now on.
+        review["changes"][update.id] = {"status": update.status, "text": _mask_known(update.text, replacements),
+                                        "finding": _finding_fingerprint(finding), "applied": False}
+    requirements = storage.list_requirements(document_id)
+    modifications, added, applied = {}, [], 0
+    for key, decision in review["changes"].items():
+        finding = findings.get(key)
+        plan = workshop_review.plan_change(finding, decision, requirements) if finding else None
+        if not plan:
+            continue
+        quote = (finding.get("quotes") or [{}])[0]
+        source = f"Workshop: {finding['transcript']}" + (f" · {quote['segment']}" if quote.get("segment") else "")
+        if plan["action"] == "update":
+            modifications[plan["id"]] = {"workshop_update": {
+                "text": plan["text"], "finding_id": key, "transcript_id": finding["transcript_id"],
+                "quote": quote.get("quote", ""), "source": source}, "add_flag": "changed in a workshop"}
+        elif plan["action"] == "reject":
+            modifications[plan["id"]] = {"review_status": "rejected", "add_flag": "removed in a workshop"}
+        elif plan["action"] == "add":
+            if not plan["text"]:
+                continue
+            new = storage.add_requirement(document_id, {
+                "id": uuid.uuid4().hex, "source_requirement_id": None, "record_kind": "requirement",
+                "requirement_type": plan["requirement_type"]
+                if plan["requirement_type"] in requirements_extraction.REQUIREMENT_TYPES else "functional",
+                "module": plan["module"], "priority": None, "derived_requirement": None,
+                "requirement_text": plan["text"], "source_context": quote.get("quote", ""),
+                "source_reference": source, "source_index": None, "review_flags": ["added in a workshop"],
+                "review_status": "approved", "confidence": 1.0,
+            })
+            added.append(new["requirement_id"])
+            decision["applied_requirement_id"] = new["requirement_id"]
+        decision["applied"] = True
+        applied += 1
+    storage.modify_requirements(document_id, modifications)
+    storage.set_workshop_review(document_id, review)
+    if applied:
+        _prepare_comparison(document_id)
+    return {"saved": len(request.updates), "applied": applied, "added": added}
+
+
+# --- Phase 2: contradictions and gaps --------------------------------------------------------------------------
+
+def _conflict_candidates(document_id: str, view: dict | None = None) -> list[dict]:
+    view = view or _workshop_view(document_id)
+    frozen = view["record"].get("workshop_questions") or {}
+    answers, findings, titles = {}, {}, {}
+    for transcript in view["approved"]:
+        tid = str(transcript["id"])
+        titles[tid] = _transcript_title(transcript)
+        result = view["results"].get(tid) or {}
+        if result.get("answers"):
+            answers[tid] = {row["question_id"]: row for row in result["answers"].get("answers") or []}
+        if result.get("analysis"):
+            findings[tid] = result["analysis"].get("findings") or []
+    return workshop_analysis.conflict_candidates(frozen.get("questions") or [], answers, findings, titles)
+
+
+def _refresh_conflicts(document_id: str, model: str) -> None:
+    """Ask the model which subjects different workshops disagree on, when what they said changed."""
+    candidates = _conflict_candidates(document_id)
+    key = workshop_analysis.conflicts_key(candidates)
+    stored = storage.get_document(document_id).get("workshop_conflicts") or {}
+    if stored.get("key") == key:
+        return
+    conflicts = workshop_analysis.check_consistency(
+        candidates, client=workshop_analysis.llm_client(llm.api_key()), model=model) if candidates else []
+    storage.set_workshop_conflicts(document_id, {"key": key, "conflicts": conflicts, "candidates": len(candidates),
+                                                 "checked_at": datetime.now(timezone.utc).isoformat(), "model": model})
+
+
+def _refresh_conflicts_safely(document_id: str, model: str) -> list[str]:
+    try:
+        _refresh_conflicts(document_id, model)
+        return []
+    except Exception:  # The job's own result is saved; the check runs again after the next transcript job.
+        logger.exception("Workshop consistency check failed for %s", document_id)
+        return ["The check for contradictions between workshops failed; it runs again after the next job."]
+
+
+@app.get("/api/rfps/{document_id}/workshop-contradictions")
+def get_workshop_contradictions(document_id: str) -> dict[str, object]:
+    """RFP-versus-workshop differences, disagreements between workshops, and the assumptions that remain."""
+    view = _workshop_view(document_id)
+    replacements = view["replacements"]
+    review = _workshop_review(view["record"])
+    changes = _changes_view(document_id, view)
+    rfp_vs_workshop = [row for row in changes["findings"] if row["type"] in ("changed", "removed")]
+    stored = view["record"].get("workshop_conflicts") or {}
+    current_key = workshop_analysis.conflicts_key(_conflict_candidates(document_id, view))
+    between = []
+    for conflict in stored.get("conflicts") or []:
+        decision = review["conflicts"].get(conflict["conflict_id"]) or {}
+        between.append({
+            **conflict, "local_label": _restore(conflict.get("label"), replacements),
+            "local_summary": _restore(conflict.get("summary"), replacements),
+            "statements": [{**statement, "local_text": _restore(statement["text"], replacements)}
+                           for statement in conflict["statements"]],
+            "review": {"status": decision.get("status", "open"),
+                       "note": _restore(decision.get("note", ""), replacements)},
+        })
+    rows = workshop_review.answer_review_rows(view["questions"], review["answers"])
+    assumptions = [{"question_id": row["question_id"], "topic": row["topic"],
+                    "question": row["local_question"], "status": row["status"],
+                    "assumption": _restore(row["review"]["assumption"], replacements),
+                    "approved": row["review"]["status"] == "approved"}
+                   for row in rows if row["review"]["assumption"] and row["review"]["status"] != "rejected"]
+    return {"rfp_vs_workshop": rfp_vs_workshop, "between_workshops": between,
+            "checked_at": stored.get("checked_at"),
+            "conflicts_stale": stored.get("key", "") != current_key if (stored or current_key) else False,
+            "assumptions": assumptions,
+            "not_discussed": sum(row["status"] == workshop_answers.NOT_DISCUSSED for row in view["questions"])}
+
+
+class ConflictReviewUpdate(BaseModel):
+    conflict_id: str = Field(max_length=80)
+    status: Literal["open", "resolved"]
+    note: str = Field(default="", max_length=4_000)
+
+
+class ConflictReviewRequest(BaseModel):
+    updates: list[ConflictReviewUpdate] = Field(max_length=500)
+
+
+@app.put("/api/rfps/{document_id}/workshop-contradictions/review")
+def review_workshop_contradictions(document_id: str, request: ConflictReviewRequest) -> dict[str, object]:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    replacements = _all_placeholders(document_id)
+    review = _workshop_review(record)
+    for update in request.updates:
+        review["conflicts"][update.conflict_id] = {"status": update.status,
+                                                   "note": _mask_known(update.note, replacements)}
+    storage.set_workshop_review(document_id, review)
+    return {"saved": len(request.updates)}
+
+
+@app.post("/api/rfps/{document_id}/workshop-contradictions/check")
+def check_workshop_contradictions(document_id: str) -> dict[str, object]:
+    """Run the check between workshops now (normally it runs at the end of every transcript job)."""
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured() + " Then recreate the API container.")
+    notes = _refresh_conflicts_safely(document_id, llm.model_name())
+    if notes:
+        raise HTTPException(status_code=502, detail=notes[0])
+    return {"checked": True}
+
+
+# --- Phase 2: user stories and exports (step 6) ----------------------------------------------------------------
+
+def run_user_stories_job(job_id: str, document_id: str, redo_all: bool) -> None:
+    """Background job: user stories with acceptance criteria for the agreed requirements."""
+    try:
+        storage.update_job(job_id, status="running", message="Writing user stories")
+        items = storage.list_comparison_items(document_id)
+        stored = (storage.get_document(document_id).get("user_stories") or {}).get("items") or {}
+        targets = workshop_outputs.story_items(items)
+        storage.update_job(job_id, total=len(targets))
+
+        def progress(done: int, count: int) -> None:
+            storage.update_job(job_id, progress=done, message=f"Wrote stories for {done} of {count} requirement(s)")
+
+        model = llm.model_name()
+        result, counts = workshop_outputs.write_user_stories(items, stored, api_key=llm.api_key(), model=model,
+                                                              redo_all=redo_all, progress=progress)
+        storage.set_user_stories(document_id, {"items": result, "model": model,
+                                               "written_at": datetime.now(timezone.utc).isoformat()})
+        notes = ([f"{counts['failed']} requirement(s) got no valid stories from the model; run it again to retry "
+                  "them."] if counts["failed"] else [])
+        storage.update_job(job_id, status="succeeded", progress=len(targets), message="User stories written",
+                           result={**counts, "notes": notes})
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("User stories job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "writing user stories"))
+
+
+class UserStoriesRequest(BaseModel):
+    redo_all: bool = False
+
+
+@app.post("/api/rfps/{document_id}/user-stories", status_code=202)
+def start_user_stories(document_id: str, request: UserStoriesRequest,
+                       background_tasks: BackgroundTasks) -> dict[str, object]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured() + " Then recreate the API container.")
+    if not workshop_outputs.story_items(storage.list_comparison_items(document_id)):
+        raise HTTPException(status_code=422, detail="There are no prepared requirements to write stories for.")
+    job, created = storage.start_job(document_id, USER_STORIES_JOB, 0)
+    if created:
+        background_tasks.add_task(run_user_stories_job, str(job["id"]), document_id, request.redo_all)
+    return {**_job_public(job), "created": created}
+
+
+def _story_rows(document_id: str, record: dict) -> tuple[list[dict], dict]:
+    """User stories with original names restored (local), and how many requirements have current stories."""
+    items = storage.list_comparison_items(document_id)
+    stored = (record.get("user_stories") or {}).get("items") or {}
+    rows = workshop_outputs.story_rows(items, stored)
+    targets = workshop_outputs.story_items(items)
+    current = [item for item in targets
+               if (stored.get(item["id"]) or {}).get("key") == workshop_outputs.story_key(item)]
+    counts = {"requirements": len(targets), "stories": len(rows),
+              "with_stories": sum(1 for item in current if stored[item["id"]].get("stories")),
+              "without_story": sum(1 for item in current if not stored[item["id"]].get("stories")),
+              "out_of_date": sum(1 for item in targets if item["id"] in stored) - len(current),
+              "missing": sum(1 for item in targets if item["id"] not in stored)}
+    replacements = _all_placeholders(document_id)
+
+    def restore(text: str | None) -> str:
+        return _restore(text, replacements)
+
+    rows = [{**row, "requirement": restore(row["requirement"]), "role": restore(row["role"]),
+             "want": restore(row["want"]), "so_that": restore(row["so_that"]),
+             "acceptance_criteria": [restore(criterion) for criterion in row["acceptance_criteria"]],
+             "clarifications": [{**entry, "answer": restore(entry.get("answer")),
+                                 "assumption": restore(entry.get("assumption")),
+                                 "question": restore(entry.get("question"))} for entry in row["clarifications"]]}
+            for row in rows]
+    return rows, counts
+
+
+@app.get("/api/rfps/{document_id}/user-stories")
+def get_user_stories(document_id: str) -> dict[str, object]:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    rows, counts = _story_rows(document_id, record)
+    return {"rows": rows, "counts": counts, "written_at": (record.get("user_stories") or {}).get("written_at")}
+
+
+def _export_stem(record: dict) -> str:
+    return re.sub(r"[^\w\- ]+", "", Path(str(record.get("original_name") or "RFP")).stem)[:80].strip() or "RFP"
+
+
+def _attachment(content: bytes, filename: str, media_type: str) -> Response:
+    return Response(content, media_type=media_type,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/rfps/{document_id}/user-stories.csv")
+def export_user_stories_csv(document_id: str) -> Response:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    rows, _counts = _story_rows(document_id, record)
+    return _attachment(workshop_outputs.user_stories_csv(rows), f"User stories - {_export_stem(record)}.csv",
+                       "text/csv; charset=utf-8")
+
+
+@app.get("/api/rfps/{document_id}/user-stories.docx")
+def export_user_stories_docx(document_id: str) -> Response:
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    rows, _counts = _story_rows(document_id, record)
+    content = workshop_outputs.user_stories_docx(rows, title=_export_stem(record), template=_template()[0])
+    return _attachment(content, f"User stories - {_export_stem(record)}.docx", DOCX_TYPE)
+
+
+XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _compliance_rows(document_id: str) -> list[list]:
+    """The compliance matrix from the current reviewed rows (rejected rows left out), names restored."""
+    requirements = storage.list_requirements(document_id)
+    items = [item for item in storage.list_comparison_items(document_id) if not effort_estimate.is_excluded(item)]
+    return proposal.compliance_rows(items, requirements_extraction.list_statements(requirements),
+                                    _all_placeholders(document_id), _app_names())
+
+
+@app.get("/api/rfps/{document_id}/compliance-matrix.xlsx")
+def export_compliance_matrix(document_id: str) -> Response:
+    """The requirement compliance matrix (the RFP's bidder response list) as Excel, sent with the proposal."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    content = proposal.compliance_xlsx(_compliance_rows(document_id), title=_export_stem(record))
+    return _attachment(content, f"Compliance matrix - {_export_stem(record)}.xlsx", XLSX_TYPE)
+
+
+OUTCOME_LABELS = {"confirmed": "Confirmed", "assumed": "Assumed", "open": "Not reviewed yet"}
+CHANGE_LABELS = {"pending": "Not reviewed yet", "approved": "Accepted", "rejected": "Rejected"}
+FINDING_LABELS = {"confirmed": "Confirmed", "changed": "Changed", "removed": "Removed", "new": "New need"}
+
+
+@app.get("/api/rfps/{document_id}/workshop-report.docx")
+def export_workshop_report(document_id: str) -> Response:
+    """The workshop report with original names restored (a local document for the consultant and the client)."""
+    view = _workshop_view(document_id)
+    record, replacements = view["record"], view["replacements"]
+    review = _workshop_review(record)
+    changes = _changes_view(document_id, view)
+    rows = workshop_review.answer_review_rows(view["questions"], review["answers"])
+    answers, assumptions = [], []
+    for row in rows:
+        decision = row["review"]
+        approved = decision["status"] == "approved"
+        outcome = ("confirmed" if decision["answer"] else "assumed") if approved else "open"
+        text = (decision["answer"] or decision["assumption"]) if approved else ""
+        answers.append({"question_id": row["question_id"], "topic": row["topic"], "question": row["local_question"],
+                        "outcome": OUTCOME_LABELS[outcome], "text": _restore(text, replacements)})
+        if approved and decision["assumption"]:
+            assumptions.append(_restore(decision["assumption"], replacements))
+    report = {
+        "title": _export_stem(record),
+        "transcripts": [{"title": t["title"], "meeting_date": t["meeting_date"], "segments": t["segments"],
+                         "summary": t["summary"]} for t in changes["transcripts"]],
+        "answers": answers,
+        "changes": [{"type": FINDING_LABELS[row["type"]], "requirement": row.get("requirement_id") or "New",
+                     "rfp_says": row["local"]["rfp_says"] or row["local"]["requirement_text"],
+                     "workshop_says": row["local"]["workshop_says"] or row["local"]["proposed_text"],
+                     "decision": CHANGE_LABELS.get(row["review"]["status"], row["review"]["status"])}
+                    for row in changes["findings"] if row["type"] != "confirmed"],
+        "contradictions": [{"subject": _restore(c.get("label"), replacements),
+                            "summary": _restore(c.get("summary"), replacements)}
+                           for c in (record.get("workshop_conflicts") or {}).get("conflicts") or []],
+        "assumptions": assumptions,
+        "compliance": _compliance_rows(document_id),
+    }
+    content = workshop_outputs.workshop_report_docx(report, template=_template()[0])
+    return _attachment(content, f"Workshop report - {_export_stem(record)}.docx", DOCX_TYPE)
+
+
+# --- Phase 2: update fit-gap and estimate for what the workshops changed ----------------------------------------
+
+def _refresh_state(item: dict, countries: list[str]) -> str:
+    """The next step an item needs: search, classify, fit (review), estimate, hours (review) or done."""
+    if effort_estimate.is_excluded(item):
+        return "done"
+    if item.get("search_key") != _search_key(item, countries):
+        return "search"
+    classification = item.get("classification")
+    if not classification or classification.get("key") != odoo_classify.classification_key(item):
+        return "classify"
+    if (item.get("classification_review") or {}).get("status", "pending_review") == "pending_review":
+        return "fit"
+    if effort_estimate.item_fit(item) not in effort_estimate.ESTIMABLE_FITS:
+        return "done"
+    estimate = item.get("estimate")
+    if not estimate or estimate.get("key") != effort_estimate.estimate_key(item):
+        return "estimate"
+    if (item.get("estimate_review") or {}).get("status", "pending_review") == "pending_review":
+        return "hours"
+    return "done"
+
+
+def _workshop_reason(item: dict) -> str:
+    if str(item.get("source_reference") or "").startswith("Workshop"):
+        return "New in a workshop"
+    if item.get("workshop_update"):
+        return "Changed in a workshop"
+    if item.get("clarifications"):
+        return "Client answer added"
+    return ""
+
+
+def run_workshop_refresh_job(job_id: str, document_id: str) -> None:
+    """Search, then classify, only the items the workshops made out of date, as the phase-1 jobs do (their results
+    show in phase 1 too). The fit decisions and the estimate follow in the phase-2 tab."""
+    try:
+        storage.update_job(job_id, status="running", progress=0, total=2,
+                           message="Step 1 of 2: searching the Odoo documentation for the changed requirements")
+        for step, (kind, runner, label) in enumerate(
+                ((SEARCH_JOB, run_odoo_search_job, "search"), (CLASSIFY_JOB, run_classify_job, "classification"))):
+            if step:
+                storage.update_job(job_id, progress=1, message="Step 2 of 2: classifying the changed requirements")
+            sub_job, _created = storage.start_job(document_id, kind, 0)
+            runner(str(sub_job["id"]), document_id)
+            finished = storage.get_job(str(sub_job["id"])) or {}
+            if finished.get("status") != "succeeded":
+                storage.update_job(job_id, status="failed",
+                                   message=f"The {label} failed: {finished.get('message') or 'see the API logs'}")
+                return
+        countries = _client_countries(storage.get_document(document_id))
+        states: dict[str, int] = {}
+        for item in storage.list_comparison_items(document_id):
+            state = _refresh_state(item, countries)
+            states[state] = states.get(state, 0) + 1
+        storage.update_job(job_id, status="succeeded", progress=2, message="Evidence and fit updated",
+                           result={"states": states})
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Workshop refresh job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "updating the fit-gap"))
+
+
+@app.post("/api/rfps/{document_id}/workshop-refresh", status_code=202)
+def start_workshop_refresh(document_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+    if not storage.get_document(document_id):
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured())
+    if not storage.list_comparison_items(document_id):
+        raise HTTPException(status_code=422, detail="There are no comparison items yet.")
+    _ensure_no_other_job(document_id, WORKSHOP_REFRESH_JOB)
+    _ensure_no_workshop_job(document_id)
+    job, created = storage.start_job(document_id, WORKSHOP_REFRESH_JOB, 2)
+    if created:
+        background_tasks.add_task(run_workshop_refresh_job, str(job["id"]), document_id)
+    return {**_job_public(job), "created": created}
+
+
+def _ensure_no_workshop_job(document_id: str) -> None:
+    """Answer matching and requirement analysis change what the refresh would redo; wait for them."""
+    for kind, name in ((WORKSHOP_ANSWERS_JOB, "answer matching"), (WORKSHOP_ANALYSIS_JOB, "workshop analysis")):
+        job = storage.latest_job(document_id, kind)
+        if job and job["status"] in ("queued", "running"):
+            raise HTTPException(status_code=409, detail=f"Wait for the running {name} job to finish.")
+
+
+@app.get("/api/rfps/{document_id}/workshop-refresh")
+def read_workshop_refresh(document_id: str) -> dict[str, object]:
+    """Items the workshops touched, and any item still waiting for a step, with the fit and hours from before the
+    workshops next to the current ones. Names are restored for the local UI."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    countries = _client_countries(record)
+    replacements = _all_placeholders(document_id)
+    restore = lambda text: requirements_extraction.restore_redactions(text or "", replacements)  # noqa: E731
+    items = storage.list_comparison_items(document_id)
+    rows, counts = [], {state: 0 for state in ("search", "classify", "fit", "estimate", "hours", "done")}
+    before_total = now_total = 0.0
+    for item in items:
+        state = _refresh_state(item, countries)
+        reason = _workshop_reason(item)
+        before = item.get("before_workshops")
+        if state == "done" and not reason and not before:
+            continue
+        counts[state] += 1
+        classification = item.get("classification") or {}
+        review = item.get("classification_review") or {}
+        estimate = item.get("estimate") or {}
+        estimate_review = item.get("estimate_review") or {}
+        hours = None
+        if estimate and effort_estimate.item_fit(item) in effort_estimate.ESTIMABLE_FITS \
+                and estimate.get("key") == effort_estimate.estimate_key(item):
+            hours = round(effort_estimate.item_hours(item)[0], 1)
+        if before and before.get("hours") is not None and hours is not None:
+            before_total += before["hours"]
+            now_total += hours
+        rows.append({
+            "id": item["id"], "requirement_id": item.get("requirement_id", ""),
+            "text": restore(item.get("comparison_text")), "reason": reason, "state": state,
+            "before_fit": (before or {}).get("fit"), "before_hours": (before or {}).get("hours"),
+            "before_text": restore((before or {}).get("text")) if before and before.get("text") != item.get(
+                "comparison_text") else "",
+            "model_fit": classification.get("fit"), "fit": review.get("fit") or classification.get("fit"),
+            "fit_decision": review.get("status", "pending_review") if classification else None,
+            "fit_note": review.get("note", ""), "confidence": classification.get("confidence"),
+            "rationale": restore(proposal.client_wording(classification.get("rationale", ""))),
+            "gaps": restore("; ".join(classification.get("gaps") or [])),
+            "flags": restore("; ".join(classification.get("flags") or [])),
+            "expected_hours": estimate.get("expected_hours"), "hours": hours,
+            "your_hours": estimate_review.get("hours"),
+            "hours_decision": estimate_review.get("status", "pending_review") if estimate else None,
+            "hours_note": estimate_review.get("note", ""),
+            "estimate_flags": restore("; ".join(estimate.get("flags") or [])),
+        })
+    order = {"search": 0, "classify": 1, "fit": 2, "estimate": 3, "hours": 4, "done": 5}
+    rows.sort(key=lambda row: (order[row["state"]], str(row["requirement_id"])))
+    summary = _estimate_summary(record, items)
+    return {"rows": rows, "counts": counts, "compared_hours": {"before": round(before_total, 1),
+                                                               "now": round(now_total, 1)},
+            "total_hours": (summary or {}).get("total_hours")}

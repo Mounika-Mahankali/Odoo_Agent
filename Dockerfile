@@ -8,6 +8,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# LibreOffice lays out the proposal to put page numbers in its table of contents and to give the PDF download.
+# Carlito and Liberation have the same letter widths as Calibri and Arial, so the pages break as they do in Word.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libreoffice-writer-nogui fonts-crosextra-carlito \
+       fonts-crosextra-caladea fonts-liberation2 fonts-roboto fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m spacy download en_core_web_sm \

@@ -1,4 +1,5 @@
-{"id": "E01", "module": "FINANCIAL ACCOUNTING", "text": "General Ledger (GL)", "type": "functional", "expected": ["accounting"]}
+
+`{"id": "E01", "module": "FINANCIAL ACCOUNTING", "text": "General Ledger (GL)", "type": "functional", "expected": ["accounting"]}
 {"id": "E02", "module": "FINANCIAL ACCOUNTING", "text": "Accounts Payable (AP)", "type": "functional", "expected": ["accounting", "purchase"]}
 {"id": "E03", "module": "FINANCIAL ACCOUNTING", "text": "Asset Management (AM)", "type": "functional", "expected": ["accounting"]}
 {"id": "E04", "module": "FINANCIAL ACCOUNTING", "text": "Expense Management", "type": "functional", "expected": ["expenses"]}

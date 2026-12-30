@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from api.llm import tokens_per_minute
 from api.odoo_search import requirement_query
 from api.requirements_extraction import _comparison_text
+from api.workshop_review import clarification_key_part, clarification_lines
 
 
 FIT_CATEGORIES: dict[str, str] = {
@@ -99,9 +100,12 @@ def quote_in_passage(quote: str, passage: str) -> bool:
 
 
 def classification_key(item: dict) -> str:
-    """Changes when the requirement wording or its evidence changes, so stale results are redone."""
+    """Changes when the requirement wording, its evidence or the client's approved workshop answers change, so stale
+    results are redone. Items without workshop answers keep the key they had before phase 2."""
     evidence_ids = [str(evidence.get("chunk_id")) for evidence in item.get("odoo_evidence") or []]
-    raw = json.dumps([requirement_query(item), item.get("comparison_kind"), evidence_ids])
+    clarifications = clarification_key_part(item)
+    raw = json.dumps([requirement_query(item), item.get("comparison_kind"), evidence_ids]
+                     + ([clarifications] if clarifications else []))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -143,6 +147,7 @@ def _requirement_block(position: int, item: dict) -> str:
         lines.append(f"client's stated problem: {item['source_text']}")
     if item.get("requirement_type"):
         lines.append(f"type: {item['requirement_type']}")
+    lines.extend(clarification_lines(item.get("clarifications") or []))
     for number, evidence in enumerate(item.get("odoo_evidence") or [], start=1):
         where = " > ".join(str(part) for part in (evidence.get("heading_path") or []) if part)
         lines.append(

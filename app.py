@@ -342,7 +342,9 @@ def render_search_settings(document_id: str) -> None:
 
 
 JOB_LABELS = {"odoo_search": "search", "odoo_classify": "classification", "effort_estimate": "estimate",
-              "proposal": "proposal draft"}
+              "proposal": "proposal draft", "workshop_answers": "answer matching",
+              "workshop_analysis": "workshop analysis", "user_stories": "user stories",
+              "workshop_refresh": "fit-gap update"}
 FIT_LABELS = {
     "standard": "Standard",
     "configuration": "Configuration",
@@ -430,6 +432,28 @@ def render_job(document_id: str, kind: str) -> None:
         if result.get("questions") is not None:
             parts.append(f"{result.get('questions_from', 0)} client question(s) merged into {result['questions']}.")
         st.caption(f"Last estimate run finished {finished} UTC: " + (" ".join(parts) or "nothing needed redoing."))
+    elif kind == "workshop_answers":
+        st.caption(
+            f"Last answer matching finished {finished} UTC: {result.get('answered', 0)} answered, "
+            f"{result.get('partial', 0)} partly answered, {result.get('deferred', 0)} deferred, "
+            f"{result.get('not_discussed', 0)} not discussed in that transcript; {result.get('set_aside', 0)} answer(s) "
+            "set aside because their quotes were not found word for word."
+        )
+    elif kind == "workshop_analysis":
+        st.caption(
+            f"Last workshop analysis finished {finished} UTC: {result.get('statements', 0)} statement(s) with "
+            f"verified quotes; {result.get('confirmed', 0)} confirmed, {result.get('changed', 0)} changed, "
+            f"{result.get('removed', 0)} removed, {result.get('new', 0)} new requirement(s). Review them in tab 3."
+        )
+    elif kind == "user_stories":
+        st.caption(
+            f"Last user-story run finished {finished} UTC: {result.get('written', 0)} requirement(s) written now, "
+            f"{result.get('reused', 0)} kept unchanged, {result.get('failed', 0)} without a valid answer."
+        )
+    elif kind == "workshop_refresh":
+        states = result.get("states") or {}
+        st.caption(f"Last fit-gap update finished {finished} UTC: evidence and fit refreshed. "
+                   f"{states.get('fit', 0)} fit(s) wait for your decision below.")
     else:
         counts = result.get("fit_counts") or {}
         summary = ", ".join(f"{FIT_LABELS.get(key, key)}: {count}" for key, count in counts.items())
@@ -948,13 +972,25 @@ def render_estimate(document_id: str, items: list[dict]) -> None:
         [{"Fit": FIT_LABELS.get(fit, fit), "Hours": hours} for fit, hours in summary["by_fit"].items()],
         hide_index=True, width="stretch",
     )
-    if summary["client_questions"]:
+    if summary["client_questions"] or summary.get("questions_frozen"):
         render_client_questions(document_id, summary)
 
 
 def render_client_questions(document_id: str, summary: dict) -> None:
     raw = summary["client_questions"]
     merged = summary.get("merged_questions")
+    if summary.get("questions_frozen"):
+        with st.expander(f"Questions for the client ({len(merged)}, frozen as sent to the client)"):
+            st.caption("Phase 2 froze this list the first time a workshop transcript was processed. Estimates no "
+                       "longer write new questions; each question ends as a confirmed answer or an assumption in "
+                       "the Phase 2 answers review.")
+            st.dataframe(
+                [{"Q": row["id"], "Topic": row["topic"], "Question": row["question"],
+                  "Relates to": ", ".join(row.get("about") or [])} for row in merged],
+                hide_index=True, width="stretch",
+                column_config={"Question": st.column_config.TextColumn(width="large")},
+            )
+        return
     title = (f"Questions for the client ({len(merged)}, merged from {len(raw)})" if merged
              else f"Questions for the client ({len(raw)}, not merged yet)")
     with st.expander(title, expanded=bool(merged)):
@@ -1164,20 +1200,38 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
     files = payload.get("files") or {}
     if not files:
         return
-    columns = st.columns(len(files))
-    for column, kind in zip(columns, sorted(files, key=lambda k: k != "proposal")):
+    labels = {"proposal": ("Download proposal (.docx)", "docx", DOCX_MIME),
+              "proposal_pdf": ("Download proposal (.pdf)", "pdf", "application/pdf"),
+              "commercial": ("Download commercial proposal (.docx)", "docx", DOCX_MIME)}
+    kinds = [kind for kind in labels if kind in files]
+    columns = st.columns(len(kinds) + 1)
+    for column, kind in zip(columns, kinds):
         try:
             content = requests.get(f"{API_URL}/api/rfps/{document_id}/proposal/file", params={"kind": kind},
-                                   timeout=30).content
+                                   timeout=60).content
         except requests.RequestException:
             continue
-        column.download_button(
-            f"Download {'proposal' if kind == 'proposal' else 'commercial proposal'} (.docx)", content,
-            file_name=f"{kind}.docx", key=f"download-{kind}-{document_id}", mime=DOCX_MIME,
-        )
+        label, extension, mime = labels[kind]
+        column.download_button(label, content, file_name=f"{kind.removesuffix('_pdf')}.{extension}",
+                               key=f"download-{kind}-{document_id}", mime=mime)
+    try:
+        matrix = requests.get(f"{API_URL}/api/rfps/{document_id}/compliance-matrix.xlsx", timeout=60)
+        matrix.raise_for_status()
+        columns[-1].download_button("Download compliance matrix (.xlsx)", matrix.content,
+                                    file_name="compliance-matrix.xlsx", mime=XLSX_MIME,
+                                    key=f"download-compliance-{document_id}")
+    except requests.RequestException:
+        pass
+    st.caption("The requirement-by-requirement response (compliance matrix) is not in the proposal document: if the "
+               "RFP asks for one, send the Excel with the proposal. It is built from the current reviewed rows; after "
+               "the workshops it is also an annexure of the workshop report.")
+    if "proposal_pdf" in files:
+        st.caption("The table of contents already has its page numbers, taken from the PDF layout. If you edit the "
+                   "document in Word and pages move, right-click the table of contents and choose Update Field "
+                   "\u2192 Update page numbers only.")
     notes = payload.get("notes") or []
     if notes:
-        st.markdown(f"**Needs a human ({len(notes)})**: also on the first page of the draft")
+        st.markdown(f"**Needs a human before sending ({len(notes)})**: these notes are not in the document")
         for note in notes:
             st.markdown(f"- {note}")
     outline = payload.get("outline") or {}
@@ -1232,6 +1286,878 @@ def render_requirement_review(document_id: str, groq_configured: bool) -> None:
         render_estimate(document_id, comparison_items)
         st.subheader("6. Draft the proposal")
         render_proposal(document_id, comparison_items)
+
+    render_phase2(document_id)
+
+
+TRANSCRIPT_TYPES = ["txt", "vtt", "srt", "docx", "pdf"]
+
+
+def render_transcript_redaction(document_id: str, transcript: dict) -> None:
+    """Local redaction preview and consent for one transcript, as for the RFP itself."""
+    transcript_id = transcript["id"]
+    preview_key = f"transcript-preview-{transcript_id}"
+    keep_input = st.text_input(
+        "Never mask these terms (comma-separated)",
+        value=", ".join(transcript.get("keep_terms") or []),
+        key=f"transcript-keep-{transcript_id}",
+        help="Speaker labels, product names or business terms that were masked by mistake. Rebuild the preview "
+             "after changing this.",
+    )
+    keep_terms = [term.strip() for term in keep_input.split(",") if term.strip()]
+    if st.button("Prepare locally redacted preview", key=f"transcript-prepare-{transcript_id}"):
+        try:
+            response = requests.get(
+                f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}/redacted-preview",
+                params={"keep": keep_terms}, timeout=120,
+            )
+            if response.status_code >= 400:
+                st.error(error_detail(response, "Could not redact the transcript."))
+            else:
+                st.session_state[preview_key] = {**response.json(), "keep_terms": keep_terms}
+        except requests.RequestException as error:
+            st.error(f"Could not prepare the redacted preview: {error}")
+
+    preview = st.session_state.get(preview_key)
+    if not preview:
+        return
+    redactions = preview.get("redactions", [])
+    kept_terms = preview.get("kept_terms", [])
+    st.caption(
+        f"{len(redactions)} speaker(s), name(s) and contact(s) masked locally. Speaker names become [SPEAKER_n]; "
+        "role labels such as \u201cFinance Head\u201d stay readable. Check both lists before approving."
+    )
+    col_masked, col_kept = st.columns(2)
+    with col_masked.expander(f"Masked ({len(redactions)})"):
+        st.dataframe(redactions, hide_index=True, width="stretch")
+    with col_kept.expander(f"Kept as business terms ({len(kept_terms)})"):
+        st.write(", ".join(kept_terms) or "None")
+    with st.expander("Review the text that will be used", expanded=True):
+        st.caption(
+            f"Edit this text to remove anything personal that was missed. The edited text is exactly what {LLM_NAME} "
+            "will receive in the next phase-2 steps. Keep the [SOURCE_INDEX=...] marker lines unchanged; empty a "
+            "segment's text to leave it out (small talk, off-topic parts)."
+        )
+        approved_text = st.text_area("Redacted transcript", value=preview["redacted_text"], height=360,
+                                     key=f"transcript-text-{transcript_id}")
+        consent_version = hashlib.sha256(approved_text.encode("utf-8")).hexdigest()[:12]
+        consent = st.checkbox(
+            f"I reviewed this exact text and approve sending it to {LLM_NAME} for workshop processing.",
+            key=f"transcript-consent-{transcript_id}-{consent_version}",
+        )
+        if st.button("Approve redacted transcript", disabled=not consent, key=f"transcript-approve-{transcript_id}"):
+            try:
+                result = requests.post(
+                    f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}/approve",
+                    json={"approved_text": approved_text, "keep_terms": preview.get("keep_terms", [])},
+                    timeout=120,
+                )
+                if result.status_code >= 400:
+                    st.error(error_detail(result, "Could not approve the transcript."))
+                else:
+                    st.session_state.pop(preview_key, None)
+                    st.success(f"Approved {result.json()['segment_count']} segment(s).")
+                    st.rerun()
+            except requests.RequestException as error:
+                st.error(f"Could not approve the transcript: {error}")
+
+
+def render_workshop_transcripts(document_id: str) -> None:
+    """Phase 2, tab 1: client workshop transcripts, their redaction and the two model passes."""
+    st.caption(
+        "After the deal is signed, add the transcripts of the client workshops: the meeting tool's TXT, VTT or SRT "
+        "export, or a DOCX or PDF. Audio files are not accepted. Each transcript is split into speaker segments "
+        "that later steps cite."
+    )
+    with st.form(f"transcript-upload-{document_id}", clear_on_submit=True):
+        upload = st.file_uploader("Transcript", type=TRANSCRIPT_TYPES, help=f"Up to {MAX_FILE_MB} MB.")
+        col_title, col_date = st.columns(2)
+        title = col_title.text_input("Workshop title (optional)", placeholder="e.g. Finance workshop")
+        meeting_date = col_date.date_input("Meeting date", value=None, format="YYYY-MM-DD")
+        submitted = st.form_submit_button("Add transcript")
+    if submitted:
+        if upload is None:
+            st.warning("Choose a transcript file first.")
+        else:
+            try:
+                response = requests.post(
+                    f"{API_URL}/api/rfps/{document_id}/transcripts",
+                    files={"file": (upload.name, upload.getvalue(), upload.type or "application/octet-stream")},
+                    data={"title": title, "meeting_date": meeting_date.isoformat() if meeting_date else ""},
+                    timeout=(5, 300),
+                )
+                if response.status_code >= 400:
+                    st.error(error_detail(response, "The transcript could not be read."))
+                else:
+                    added = response.json()
+                    st.session_state[f"active-transcript-{document_id}"] = added["id"]
+                    speakers = ", ".join(row["speaker"] for row in added["speakers"]) or "no speaker labels found"
+                    if added["created"]:
+                        st.success(f"Added {added['original_name']}: {added['segment_count']} segment(s); "
+                                   f"speakers: {speakers}.")
+                    else:
+                        st.info("This exact transcript was already added to this RFP.")
+            except requests.RequestException as error:
+                st.error(f"Could not upload the transcript: {error}")
+
+    try:
+        listed = requests.get(f"{API_URL}/api/rfps/{document_id}/transcripts", timeout=15)
+        listed.raise_for_status()
+        transcripts = listed.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load the transcripts: {error}")
+        return
+    if not transcripts:
+        st.caption("No transcripts yet.")
+        return
+
+    st.dataframe(
+        [{"Workshop": row["title"] or row["original_name"], "Meeting date": row["meeting_date"] or "",
+          "Segments": row["segment_count"], "Speakers": len(row["speakers"] or []),
+          "Status": "Approved" if row["status"] == "approved" else "Redaction to review"} for row in transcripts],
+        hide_index=True, width="stretch",
+    )
+    labels = {f"{row['title'] or row['original_name']} \u00b7 {row['meeting_date'] or row['uploaded_at'][:10]} "
+              f"\u00b7 {row['id'][:8]}": row["id"] for row in transcripts}
+    active = st.session_state.get(f"active-transcript-{document_id}")
+    names = list(labels)
+    index = next((position for position, name in enumerate(names) if labels[name] == active), 0)
+    transcript_id = labels[st.selectbox("Open a transcript", names, index=index, key=f"transcript-pick-{document_id}")]
+    try:
+        detail = requests.get(f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}", timeout=15)
+        detail.raise_for_status()
+        transcript = detail.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load the transcript: {error}")
+        return
+
+    segments = transcript["segments"]
+    col_segments, col_speakers, col_times = st.columns(3)
+    col_segments.metric("Segments", len(segments))
+    col_speakers.metric("Speakers", len(transcript["speakers"] or []))
+    col_times.metric("Timestamps", "Yes" if any(segment.get("time") for segment in segments) else "No")
+    if not transcript["speakers"]:
+        st.info("No speaker labels were recognised, so each paragraph is one segment. This is fine for meeting notes.")
+    with st.expander("Parsed segments (original wording, shown locally only)"):
+        st.dataframe(
+            [{"Segment": s["id"], "Time": s.get("time") or "", "Speaker": s.get("speaker") or "", "Text": s["text"]}
+             for s in segments],
+            hide_index=True, width="stretch", column_config={"Text": st.column_config.TextColumn(width="large")},
+        )
+
+    if transcript["status"] == "approved":
+        approved = transcript.get("approved_segments") or []
+        st.success(f"Redaction approved on {(transcript.get('approved_at') or '')[:10]}: {len(approved)} segment(s) "
+                   "ready for workshop processing.")
+        with st.expander("Approved redacted text"):
+            st.dataframe(
+                [{"Segment": s["id"], "Time": s.get("time") or "", "Speaker": s.get("speaker") or "", "Text": s["text"]}
+                 for s in approved],
+                hide_index=True, width="stretch", column_config={"Text": st.column_config.TextColumn(width="large")},
+            )
+        with st.expander("Redo the redaction"):
+            render_transcript_redaction(document_id, transcript)
+    else:
+        render_transcript_redaction(document_id, transcript)
+
+    if transcript["status"] == "approved":
+        st.markdown("#### Process this workshop")
+        st.caption("Two passes, each independent: the answers to the client questions (tab 2) and the requirement "
+                   "changes with the workshop summary (tabs 3 and 5).")
+        render_answer_matching(document_id, transcript_id, load_workshop_answers(document_id))
+        render_workshop_analysis(document_id, transcript_id,
+                                 get_json(f"/api/rfps/{document_id}/workshop-changes", "Could not load the analysis."))
+
+    with st.expander("Delete this transcript"):
+        confirm = st.checkbox("Delete the transcript and its approved text", key=f"transcript-del-ok-{transcript_id}")
+        if st.button("Delete", disabled=not confirm, key=f"transcript-del-{transcript_id}"):
+            try:
+                deleted = requests.delete(f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}", timeout=30)
+                if deleted.status_code >= 400:
+                    st.error(error_detail(deleted, "Could not delete the transcript."))
+                else:
+                    st.session_state.pop(f"active-transcript-{document_id}", None)
+                    st.rerun()
+            except requests.RequestException as error:
+                st.error(f"Could not delete the transcript: {error}")
+
+
+ANSWER_STATUS_LABELS = {"answered": "Answered", "partial": "Partly answered", "deferred": "Deferred by client",
+                        "not_discussed": "Not discussed"}
+
+
+def load_workshop_answers(document_id: str) -> dict | None:
+    try:
+        response = requests.get(f"{API_URL}/api/rfps/{document_id}/workshop-answers", timeout=30)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load the workshop answers: {error}")
+        return None
+
+
+def render_answer_matching(document_id: str, transcript_id: str, answers: dict | None) -> None:
+    """Start answer matching for the selected approved transcript and show its progress and set-aside answers."""
+    entry = next((row for row in (answers or {}).get("transcripts") or [] if row["id"] == transcript_id), {})
+    questions = (answers or {}).get("questions") or []
+    if not questions:
+        st.info("There are no client questions to match yet: run the phase-1 estimate first, which writes them.")
+        return
+    if entry.get("processed"):
+        if entry.get("stale"):
+            st.warning("The approved text changed since its answers were matched. Match the answers again.")
+        label = "Find the answers again"
+    else:
+        label = "Find answers to the client questions"
+    frozen_note = ("" if answers.get("frozen") else
+                   f" The {len(questions)} current question(s) are frozen as the list sent to the client the first time.")
+    if st.button(label, key=f"answers-start-{transcript_id}", disabled=not groq_configured,
+                 help=f"Sends the approved redacted transcript and the questions to {LLM_NAME} in parts. Every answer "
+                      "must quote the transcript word for word." + frozen_note):
+        try:
+            started = requests.post(f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}/answers", timeout=30)
+            if started.status_code >= 400:
+                st.error(error_detail(started, "Could not start the answer matching."))
+            else:
+                job = started.json()
+                st.session_state[f"job-seen-{document_id}-workshop_answers"] = job["id"]
+                if not job["created"]:
+                    st.info("Answer matching is already running for this RFP.")
+        except requests.RequestException as error:
+            st.error(f"Could not start the answer matching: {error}")
+    if not groq_configured:
+        st.caption(f"Add {LLM_KEY} to the local .env file, then recreate the API container to match answers.")
+    render_job(document_id, "workshop_answers")
+    set_aside = entry.get("set_aside") or []
+    if set_aside:
+        with st.expander(f"Answers set aside for this transcript ({len(set_aside)}): quotes not found word for word"):
+            st.dataframe(
+                [{"Question": row["question_id"], "Status": ANSWER_STATUS_LABELS.get(row["status"], row["status"]),
+                  "Model's answer": row["local_answer"],
+                  "Model's quote": " | ".join(quote["local_quote"] for quote in row["quotes"])} for row in set_aside],
+                hide_index=True, width="stretch",
+            )
+
+
+def render_workshop_answers(answers: dict) -> None:
+    """Every frozen question with the answer found across all processed transcripts."""
+    processed = [row for row in answers.get("transcripts") or [] if row.get("processed")]
+    if not processed:
+        return
+    st.markdown("#### Answers to the client questions")
+    counts = answers.get("counts") or {}
+    columns = st.columns(4)
+    for column, status in zip(columns, ANSWER_STATUS_LABELS):
+        column.metric(ANSWER_STATUS_LABELS[status], counts.get(status, 0))
+    st.caption(
+        f"{len(answers['questions'])} question(s) frozen on {(answers.get('frozen_at') or '')[:10]} as sent to the "
+        f"client, matched against {len(processed)} transcript(s). No new questions are written: what is not "
+        "discussed becomes an assumption (tab 2). The answer shown is the most complete one; between equally "
+        "complete ones, the one with more quoted client words, then the later workshop."
+    )
+    stale = [row["title"] for row in processed if row.get("stale")]
+    if stale:
+        st.warning(f"Out of date (approved text changed): {', '.join(stale)}. Match their answers again.")
+    show = st.multiselect("Show", list(ANSWER_STATUS_LABELS), default=list(ANSWER_STATUS_LABELS),
+                          format_func=ANSWER_STATUS_LABELS.get, key="answers-filter")
+    rows = []
+    for row in answers["questions"]:
+        if row["status"] not in show:
+            continue
+        best = row["sources"][row["best_source"]] if row.get("best_source") is not None else None
+        quote = (best or {}).get("quotes", [{}])[0] if best and best.get("quotes") else {}
+        rows.append({
+            "Q": row["question_id"], "Topic": row["topic"], "Question": row["local_question"],
+            "Status": ANSWER_STATUS_LABELS.get(row["status"], row["status"]), "Answer": row["answer"],
+            "Still open": row.get("open") or "",
+            "Said by": " \u00b7 ".join(part for part in (quote.get("local_speaker"), quote.get("time"),
+                                                       (best or {}).get("transcript")) if part),
+            "Quote": quote.get("local_quote", ""),
+            "Mentioned in": len(row["sources"]),
+            "Relates to": ", ".join(row.get("about") or []),
+        })
+    st.dataframe(rows, hide_index=True, width="stretch",
+                 column_config={"Question": st.column_config.TextColumn(width="medium"),
+                                "Answer": st.column_config.TextColumn(width="large"),
+                                "Quote": st.column_config.TextColumn(width="large")})
+    st.caption("Names are shown restored for you only; the stored answers keep the redacted placeholders.")
+
+
+# --- Phase 2 tabs ----------------------------------------------------------------------------------------------
+
+REVIEW_LABELS = {"pending": "Not reviewed", "approved": "Approved", "rejected": "Rejected"}
+FINDING_LABELS = {"confirmed": "Confirmed", "changed": "Changed", "removed": "Removed", "new": "New need"}
+NOTE_LABELS = {"as_is": "Current process", "to_be": "Desired process", "decision": "Decisions",
+               "figure": "Key figures"}
+CSV_MIME = "text/csv"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def get_json(path: str, failure: str) -> dict | None:
+    try:
+        response = requests.get(f"{API_URL}{path}", timeout=60)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as error:
+        st.error(f"{failure} {error}")
+        return None
+
+
+def post_job(path: str, document_id: str, kind: str, failure: str, payload: dict | None = None) -> None:
+    try:
+        started = requests.post(f"{API_URL}{path}", json=payload, timeout=30)
+    except requests.RequestException as error:
+        st.error(f"{failure} {error}")
+        return
+    if started.status_code >= 400:
+        st.error(error_detail(started, failure))
+        return
+    job = started.json()
+    st.session_state[f"job-seen-{document_id}-{kind}"] = job["id"]
+    if not job["created"]:
+        st.info(f"A {JOB_LABELS[kind]} is already running for this RFP.")
+
+
+def render_phase2(document_id: str) -> None:
+    """Phase 2: requirement gathering from the client workshops, after the deal is signed."""
+    st.divider()
+    st.subheader("Phase 2 \u00b7 Requirement gathering")
+    st.caption(
+        "After the deal is signed: add the workshop transcripts, match them to the questions sent to the client, "
+        "review the answers and the requirement changes, then export the workshop report and the user stories. "
+        "No new questions are written: every question ends as a confirmed answer or an assumption."
+    )
+    tabs = st.tabs(["1 \u00b7 Transcripts", "2 \u00b7 Answers review", "3 \u00b7 Requirement changes",
+                    "4 \u00b7 Update fit & estimate", "5 \u00b7 Contradictions & gaps", "6 \u00b7 Summary",
+                    "7 \u00b7 User stories & exports"])
+    with tabs[0]:
+        render_workshop_transcripts(document_id)
+    with tabs[1]:
+        render_answer_review(document_id)
+    with tabs[2]:
+        render_workshop_changes(document_id)
+    with tabs[3]:
+        render_workshop_refresh(document_id)
+    with tabs[4]:
+        render_contradictions(document_id)
+    with tabs[5]:
+        render_workshop_summary(document_id)
+    with tabs[6]:
+        render_user_stories(document_id)
+
+
+def render_workshop_analysis(document_id: str, transcript_id: str, changes: dict | None) -> None:
+    """Start the requirement analysis and summary for the selected approved transcript."""
+    entry = next((row for row in (changes or {}).get("transcripts") or [] if row["id"] == transcript_id), {})
+    if entry.get("stale"):
+        st.warning("The approved text changed since this workshop was analysed. Analyse it again.")
+    label = "Analyse requirements and summary again" if entry.get("analysed") else "Analyse requirements and summary"
+    if st.button(label, key=f"analysis-start-{transcript_id}", disabled=not groq_configured,
+                 help=f"Sends the approved redacted transcript to {LLM_NAME} in parts: what the client confirmed, "
+                      "changed, dropped or newly asked for, and a summary by topic. Every statement must quote the "
+                      "transcript word for word."):
+        post_job(f"/api/rfps/{document_id}/transcripts/{transcript_id}/analysis", document_id, "workshop_analysis",
+                 "Could not start the workshop analysis.")
+    render_job(document_id, "workshop_analysis")
+
+
+# Tab 2 ---------------------------------------------------------------------------------------------------------
+
+def render_answer_review(document_id: str) -> None:
+    note = st.session_state.pop(f"answer-review-note-{document_id}", None)
+    if note:
+        st.success(note)
+    answers = load_workshop_answers(document_id)
+    if not answers or not any(row.get("processed") for row in answers.get("transcripts") or []):
+        st.info("Match the answers of an approved transcript first (tab 1).")
+        return
+    render_workshop_answers(answers)
+    st.markdown("#### Your review: answers and assumptions")
+    reviewed = answers.get("reviewed") or {}
+    st.caption(
+        f"{reviewed.get('approved', 0)} approved, {reviewed.get('rejected', 0)} rejected, "
+        f"{reviewed.get('pending', 0)} not reviewed. Approve what the client confirmed (the answer) and what we take "
+        "for granted where the client did not answer (the assumption). Approved answers are attached to the "
+        "requirements each question came from; tab 4 then redoes the fit and estimate of exactly those "
+        "requirements with the client's answer, without writing new questions."
+    )
+    rows = answers["questions"]
+    changed = [row["question_id"] for row in rows if row["review"]["changed_since_review"]]
+    if changed:
+        st.warning(f"The transcripts now say something else for {', '.join(changed)} than when you reviewed them.")
+    show = st.multiselect("Show", list(REVIEW_LABELS), default=["pending", "approved"], format_func=REVIEW_LABELS.get,
+                          key=f"answer-review-filter-{document_id}")
+    shown = [row for row in rows if row["review"]["status"] in show]
+    table = [{
+        "Q": row["question_id"], "Question": row["local_question"],
+        "Found": ANSWER_STATUS_LABELS.get(row["status"], row["status"]),
+        "Decision": row["review"]["status"],
+        "Confirmed answer": row["review"]["local_answer"],
+        "Assumption": row["review"]["local_assumption"],
+    } for row in shown]
+    edited = st.data_editor(
+        table, hide_index=True, width="stretch", key=f"answer-review-editor-{document_id}-{'-'.join(show)}",
+        column_config={
+            "Q": st.column_config.TextColumn(disabled=True, width="small"),
+            "Question": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Found": st.column_config.TextColumn(disabled=True, width="small"),
+            "Decision": st.column_config.SelectboxColumn(options=list(REVIEW_LABELS), required=True, width="small"),
+            "Confirmed answer": st.column_config.TextColumn(width="large"),
+            "Assumption": st.column_config.TextColumn(width="large"),
+        },
+    )
+    if hasattr(edited, "to_dict"):
+        edited = edited.to_dict("records")
+    col_save, col_all = st.columns(2)
+    by_id = {row["question_id"]: row for row in shown}
+
+    def update(row: dict, status: str) -> dict:
+        return {"question_id": row["Q"], "status": status, "answer": row["Confirmed answer"] or "",
+                "assumption": row["Assumption"] or ""}
+
+    if col_save.button("Save review", key=f"answer-review-save-{document_id}", type="primary"):
+        updates = [update(row, row["Decision"]) for row in edited
+                   if (row["Decision"], row["Confirmed answer"] or "", row["Assumption"] or "") != (
+                       by_id[row["Q"]]["review"]["status"], by_id[row["Q"]]["review"]["local_answer"],
+                       by_id[row["Q"]]["review"]["local_assumption"])
+                   or by_id[row["Q"]]["review"].get("changed_since_review")]
+        save_answer_review(document_id, updates)
+    if col_all.button("Approve every shown row as it is", key=f"answer-review-all-{document_id}"):
+        save_answer_review(document_id, [update(row, "approved") for row in edited])
+    st.caption("You see original names; the saved text keeps the redaction placeholders for names already known. "
+               "A new name you type here is sent to the AI provider as written in later classification and estimate "
+               "runs.")
+
+
+def save_answer_review(document_id: str, updates: list[dict]) -> None:
+    if not updates:
+        st.info("Nothing changed.")
+        return
+    try:
+        saved = requests.put(f"{API_URL}/api/rfps/{document_id}/workshop-answers/review",
+                             json={"updates": updates}, timeout=60)
+    except requests.RequestException as error:
+        st.error(f"Could not save the review: {error}")
+        return
+    if saved.status_code >= 400:
+        st.error(error_detail(saved, "Could not save the review."))
+        return
+    result = saved.json()
+    st.session_state[f"answer-review-note-{document_id}"] = (
+        f"Saved {result['saved']} decision(s). {result['items_updated']} requirement(s) now carry new client "
+        "answers. Update their fit and estimate in tab 4 (only those are redone).")
+    st.rerun()
+
+
+# Tab 3 ---------------------------------------------------------------------------------------------------------
+
+def render_workshop_changes(document_id: str) -> None:
+    changes = get_json(f"/api/rfps/{document_id}/workshop-changes", "Could not load the requirement changes.")
+    if changes is None:
+        return
+    analysed = [row for row in changes["transcripts"] if row["analysed"]]
+    if not analysed:
+        st.info("Analyse an approved transcript first (tab 1: Analyse requirements and summary).")
+        return
+    counts = changes["counts"]
+    columns = st.columns(4)
+    for column, kind in zip(columns, FINDING_LABELS):
+        column.metric(FINDING_LABELS[kind], counts.get(kind, 0))
+    stale = [row["title"] for row in analysed if row["stale"]]
+    if stale:
+        st.warning(f"Approved text changed since the analysis: {', '.join(stale)}. Analyse again.")
+    st.caption(
+        "Each finding compares what the client said in a workshop with the requirement from the RFP. Accepting a "
+        "finding changes phase 1 once: a changed requirement is compared and estimated with the workshop wording "
+        "(the RFP wording is kept for reference), a removed one is rejected, a new need is added as an approved "
+        "requirement. Then update the fit and estimate of the changed items in tab 4."
+    )
+    show = st.multiselect("Show", [kind for kind in FINDING_LABELS], default=["changed", "removed", "new"],
+                          format_func=FINDING_LABELS.get, key=f"changes-filter-{document_id}")
+    shown = [row for row in changes["findings"] if row["type"] in show]
+    if not shown:
+        st.caption("No findings of these kinds.")
+        return
+    table = [{
+        "id": row["id"], "Finding": row["label"], "Type": FINDING_LABELS.get(row["type"], row["type"]),
+        "Requirement": row.get("requirement_id") or "New",
+        "RFP says": row["local"]["rfp_says"] or row["local"]["requirement_text"],
+        "Workshop says": row["local"]["workshop_says"],
+        "Quote": " | ".join(f"{q.get('segment')}: {q['local_quote']}" for q in row["quotes"][:2]),
+        "Decision": row["review"]["status"],
+        "Requirement wording to use": row["review"]["local_text"],
+        "Applied": ("Yes" + (f" ({row['review']['applied_requirement_id']})"
+                             if row["review"].get("applied_requirement_id") else "")) if row["review"]["applied"]
+                   else "",
+    } for row in shown]
+    edited = st.data_editor(
+        table, hide_index=True, width="stretch", key=f"changes-editor-{document_id}-{'-'.join(show)}",
+        column_config={
+            "id": None,
+            "Finding": st.column_config.TextColumn(disabled=True, width="small"),
+            "Type": st.column_config.TextColumn(disabled=True, width="small"),
+            "Requirement": st.column_config.TextColumn(disabled=True, width="small"),
+            "RFP says": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Workshop says": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Quote": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Decision": st.column_config.SelectboxColumn(options=list(REVIEW_LABELS), required=True, width="small"),
+            "Requirement wording to use": st.column_config.TextColumn(width="large"),
+            "Applied": st.column_config.TextColumn(disabled=True, width="small"),
+        },
+    )
+    if hasattr(edited, "to_dict"):
+        edited = edited.to_dict("records")
+    by_id = {row["id"]: row for row in shown}
+    if st.button("Save decisions and apply the accepted ones", key=f"changes-save-{document_id}", type="primary"):
+        updates = [{"id": row["id"], "status": row["Decision"], "text": row["Requirement wording to use"] or ""}
+                   for row in edited if not by_id[row["id"]]["review"]["applied"]
+                   and (row["Decision"], row["Requirement wording to use"] or "") != (
+                       by_id[row["id"]]["review"]["status"], by_id[row["id"]]["review"]["local_text"])]
+        if not updates:
+            st.info("Nothing changed.")
+            return
+        try:
+            saved = requests.put(f"{API_URL}/api/rfps/{document_id}/workshop-changes/review",
+                                 json={"updates": updates}, timeout=120)
+        except requests.RequestException as error:
+            st.error(f"Could not save the decisions: {error}")
+            return
+        if saved.status_code >= 400:
+            st.error(error_detail(saved, "Could not save the decisions."))
+            return
+        result = saved.json()
+        note = f"Saved {result['saved']} decision(s); applied {result['applied']} to the requirements."
+        if result["added"]:
+            note += f" Added {', '.join(result['added'])}."
+        if result["applied"]:
+            note += " Update the fit and estimate of the changed items in tab 4."
+        st.session_state[f"changes-note-{document_id}"] = note
+        st.rerun()
+    note = st.session_state.pop(f"changes-note-{document_id}", None)
+    if note:
+        st.success(note)
+    st.caption("An applied finding cannot be undone here; edit or reject the requirement in phase 1 step 2 instead.")
+
+
+# Tab 4 ---------------------------------------------------------------------------------------------------------
+
+REFRESH_STEPS = {"search": "Search", "classify": "Classify", "fit": "Review fit", "estimate": "Estimate",
+                 "hours": "Review hours", "done": "Up to date"}
+
+
+def _fit_label(fit: str | None) -> str:
+    return FIT_LABELS.get(fit, fit) if fit else "\u2014"
+
+
+def render_workshop_refresh(document_id: str) -> None:
+    """Redo the evidence, fit and estimate of exactly the requirements the workshops changed, without phase 1."""
+    data = get_json(f"/api/rfps/{document_id}/workshop-refresh", "Could not load the fit-gap update.")
+    if data is None:
+        return
+    st.caption(
+        "Approved answers (tab 2) and accepted requirement changes (tab 3) make the fit and the estimate of exactly "
+        "those requirements out of date. Update them here in four steps; nothing else is redone and no question is "
+        "asked again. The results also show in phase 1 steps 3\u20135, and the proposal and workshop report use them."
+    )
+    counts = data["counts"]
+    rows = data["rows"]
+    if not rows:
+        st.info("Nothing to update yet. Approve answers in tab 2 or accept requirement changes in tab 3 first.")
+        return
+    metrics = st.columns(5)
+    metrics[0].metric("To search & classify", counts["search"] + counts["classify"])
+    metrics[1].metric("Fit to review", counts["fit"])
+    metrics[2].metric("To estimate", counts["estimate"])
+    metrics[3].metric("Hours to review", counts["hours"])
+    metrics[4].metric("Up to date", counts["done"])
+
+    st.markdown("**Step 1 \u00b7 Update evidence and fit**")
+    waiting = counts["search"] + counts["classify"]
+    if st.button(f"Search and classify {waiting} changed requirement(s)", key=f"refresh-start-{document_id}",
+                 disabled=not waiting or not groq_configured,
+                 help="Searches the Odoo documentation and classifies only the requirements whose wording or "
+                      "client answers changed."):
+        post_job(f"/api/rfps/{document_id}/workshop-refresh", document_id, "workshop_refresh",
+                 "Could not start the fit-gap update.")
+    render_job(document_id, "workshop_refresh")
+
+    st.markdown("**Step 2 \u00b7 Review the new fit**")
+    fit_rows = [row for row in rows if row["state"] == "fit"]
+    if not fit_rows:
+        st.caption("No fit is waiting for a decision.")
+    else:
+        if st.button(f"Approve the model's fit for all {len(fit_rows)}", key=f"refresh-approve-fit-{document_id}"):
+            if put_json(f"/api/rfps/{document_id}/comparison-items/review",
+                        [{"id": row["id"], "fit": row["model_fit"], "status": "approved", "note": row["fit_note"],
+                          "apps": None} for row in fit_rows], "Could not save the fit decisions."):
+                st.rerun()
+        edited = st.data_editor(
+            [{"id": row["id"], "ID": row["requirement_id"], "Requirement": row["text"], "Why": row["reason"],
+              "Before": _fit_label(row["before_fit"]), "Model verdict": _fit_label(row["model_fit"]),
+              "Fit": row["fit"], "Gaps": row["gaps"], "Rationale": row["rationale"], "Flags": row["flags"],
+              "Decision": row["fit_decision"], "Note": row["fit_note"]} for row in fit_rows],
+            hide_index=True, width="stretch", key=f"refresh-fit-editor-{document_id}",
+            column_config={
+                "id": None,
+                "ID": st.column_config.TextColumn(disabled=True, width="small"),
+                "Requirement": st.column_config.TextColumn(disabled=True, width="large"),
+                "Why": st.column_config.TextColumn(disabled=True, width="small"),
+                "Before": st.column_config.TextColumn(disabled=True, width="small",
+                                                      help="The approved fit before the workshops."),
+                "Model verdict": st.column_config.TextColumn(disabled=True, width="small"),
+                "Fit": st.column_config.SelectboxColumn(options=list(FIT_LABELS), required=True, width="small"),
+                "Gaps": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Rationale": st.column_config.TextColumn(disabled=True, width="large"),
+                "Flags": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Decision": st.column_config.SelectboxColumn(options=REVIEW_STATUSES, required=True, width="small"),
+                "Note": st.column_config.TextColumn(width="medium",
+                                                    help="Required when you change the fit; the client reads it."),
+            },
+        )
+        if st.button("Save fit decisions", key=f"refresh-save-fit-{document_id}"):
+            if hasattr(edited, "to_dict"):
+                edited = edited.to_dict("records")
+            if put_json(f"/api/rfps/{document_id}/comparison-items/review",
+                        [{"id": row["id"], "fit": row["Fit"], "status": row["Decision"], "note": row["Note"] or "",
+                          "apps": None} for row in edited], "Could not save the fit decisions."):
+                st.rerun()
+
+    st.markdown("**Step 3 \u00b7 Estimate the changed requirements**")
+    if st.button(f"Estimate {counts['estimate']} requirement(s)", key=f"refresh-estimate-{document_id}",
+                 disabled=not counts["estimate"] or not groq_configured,
+                 help="Estimates only the requirements with an approved fit whose estimate is out of date."):
+        start_job(document_id, "estimate", "effort_estimate", False)
+    render_job(document_id, "effort_estimate")
+
+    st.markdown("**Step 4 \u00b7 Review the new hours**")
+    hour_rows = [row for row in rows if row["state"] == "hours"]
+    if not hour_rows:
+        st.caption("No estimate is waiting for a decision.")
+    else:
+        if st.button(f"Approve all {len(hour_rows)} estimate(s)", key=f"refresh-approve-hours-{document_id}"):
+            if put_json(f"/api/rfps/{document_id}/comparison-items/estimate-review",
+                        [{"id": row["id"], "status": "approved", "hours": row["your_hours"],
+                          "note": row["hours_note"]} for row in hour_rows], "Could not save the estimate decisions."):
+                st.rerun()
+        edited_hours = st.data_editor(
+            [{"id": row["id"], "ID": row["requirement_id"], "Requirement": row["text"], "Why": row["reason"],
+              "Before (h)": row["before_hours"], "Expected (h)": row["expected_hours"],
+              "Your hours": row["your_hours"], "Flags": row["estimate_flags"], "Decision": row["hours_decision"],
+              "Note": row["hours_note"]} for row in hour_rows],
+            hide_index=True, width="stretch", key=f"refresh-hours-editor-{document_id}",
+            column_config={
+                "id": None,
+                "ID": st.column_config.TextColumn(disabled=True, width="small"),
+                "Requirement": st.column_config.TextColumn(disabled=True, width="large"),
+                "Why": st.column_config.TextColumn(disabled=True, width="small"),
+                "Before (h)": st.column_config.NumberColumn(disabled=True, format="%.1f", width="small",
+                                                            help="The approved hours before the workshops."),
+                "Expected (h)": st.column_config.NumberColumn(disabled=True, format="%.1f", width="small"),
+                "Your hours": st.column_config.NumberColumn(min_value=0.0, format="%.1f", width="small",
+                                                            help="Leave empty to use the expected hours."),
+                "Flags": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Decision": st.column_config.SelectboxColumn(options=REVIEW_STATUSES, required=True, width="small"),
+                "Note": st.column_config.TextColumn(width="medium"),
+            },
+        )
+        if st.button("Save estimate decisions", key=f"refresh-save-hours-{document_id}"):
+            if hasattr(edited_hours, "to_dict"):
+                edited_hours = edited_hours.to_dict("records")
+            payload = []
+            for row in edited_hours:
+                hours = row["Your hours"]
+                hours = None if hours is None or (isinstance(hours, float) and math.isnan(hours)) else float(hours)
+                payload.append({"id": row["id"], "status": row["Decision"], "hours": hours, "note": row["Note"] or ""})
+            if put_json(f"/api/rfps/{document_id}/comparison-items/estimate-review", payload,
+                        "Could not save the estimate decisions."):
+                st.rerun()
+
+    st.markdown("**Before and after the workshops**")
+    compared = data["compared_hours"]
+    if compared["before"] or compared["now"]:
+        st.caption(f"Requirements with hours both before and now: {compared['before']:,.1f} h \u2192 "
+                   f"{compared['now']:,.1f} h. Project total now: {data.get('total_hours') or 0:,.0f} h "
+                   "(with base setup and allowances).")
+    st.dataframe(
+        [{"ID": row["requirement_id"], "Requirement": row["text"], "Why": row["reason"] or "\u2014",
+          "Next step": REFRESH_STEPS[row["state"]], "Fit before": _fit_label(row["before_fit"]),
+          "Fit now": _fit_label(row["fit"] if row["fit_decision"] == "approved" else None),
+          "Hours before": row["before_hours"], "Hours now": row["hours"]} for row in rows],
+        hide_index=True, width="stretch",
+        column_config={"Hours before": st.column_config.NumberColumn(format="%.1f"),
+                       "Hours now": st.column_config.NumberColumn(format="%.1f")},
+    )
+    if all(row["state"] == "done" for row in rows):
+        st.success("Everything the workshops changed is classified and estimated. Draft the proposal again in "
+                   "phase 1 step 6 to see the updated scope and price.")
+
+
+# Tab 5 ---------------------------------------------------------------------------------------------------------
+
+def render_contradictions(document_id: str) -> None:
+    data = get_json(f"/api/rfps/{document_id}/workshop-contradictions", "Could not load the contradictions.")
+    if data is None:
+        return
+    st.markdown("#### RFP versus workshops")
+    rfp_rows = data["rfp_vs_workshop"]
+    if rfp_rows:
+        st.dataframe([{
+            "Finding": row["label"], "Requirement": row.get("requirement_id"),
+            "Type": FINDING_LABELS.get(row["type"], row["type"]),
+            "RFP says": row["local"]["rfp_says"] or row["local"]["requirement_text"],
+            "Workshop says": row["local"]["workshop_says"] or row["local"]["proposed_text"],
+            "Decision": REVIEW_LABELS.get(row["review"]["status"]),
+        } for row in rfp_rows], hide_index=True, width="stretch")
+        st.caption("Decide on these in tab 3.")
+    else:
+        st.caption("No requirement was changed or removed in the analysed workshops.")
+
+    st.markdown("#### Between workshops")
+    if data["conflicts_stale"]:
+        st.warning("What the workshops said changed since the last check.")
+    if st.button("Check for contradictions between workshops now", key=f"conflicts-check-{document_id}",
+                 disabled=not groq_configured,
+                 help="Runs automatically at the end of every answer matching or analysis. One request to "
+                      f"{LLM_NAME} per batch of subjects discussed in two or more workshops."):
+        try:
+            checked = requests.post(f"{API_URL}/api/rfps/{document_id}/workshop-contradictions/check", timeout=300)
+            if checked.status_code >= 400:
+                st.error(error_detail(checked, "The check failed."))
+            else:
+                st.rerun()
+        except requests.RequestException as error:
+            st.error(f"The check failed: {error}")
+    conflicts = data["between_workshops"]
+    if conflicts:
+        table = [{"conflict_id": c["conflict_id"], "Subject": c["local_label"], "Contradiction": c["local_summary"],
+                  "What each workshop said": " | ".join(f"{s['transcript']}: {s['local_text']}"
+                                                         for s in c["statements"]),
+                  "Status": c["review"]["status"], "Resolution note": c["review"]["note"]} for c in conflicts]
+        edited = st.data_editor(
+            table, hide_index=True, width="stretch", key=f"conflicts-editor-{document_id}",
+            column_config={
+                "conflict_id": None,
+                "Subject": st.column_config.TextColumn(disabled=True, width="medium"),
+                "Contradiction": st.column_config.TextColumn(disabled=True, width="medium"),
+                "What each workshop said": st.column_config.TextColumn(disabled=True, width="large"),
+                "Status": st.column_config.SelectboxColumn(options=["open", "resolved"], required=True,
+                                                           width="small"),
+                "Resolution note": st.column_config.TextColumn(width="medium"),
+            },
+        )
+        if hasattr(edited, "to_dict"):
+            edited = edited.to_dict("records")
+        if st.button("Save", key=f"conflicts-save-{document_id}"):
+            updates = [{"conflict_id": row["conflict_id"], "status": row["Status"],
+                        "note": row["Resolution note"] or ""} for row in edited]
+            if put_json(f"/api/rfps/{document_id}/workshop-contradictions/review", {"updates": updates},
+                        "Could not save."):
+                st.rerun()
+        st.caption("Resolve a contradiction by accepting the right finding or answer in tabs 2 and 3; note here how "
+                   "it was settled.")
+    elif data.get("checked_at"):
+        st.caption(f"No contradictions found (checked {data['checked_at'][:16].replace('T', ' ')} UTC).")
+    else:
+        st.caption("Not checked yet: it needs two or more processed workshops that discuss the same subject.")
+
+    st.markdown("#### Gaps: assumptions instead of answers")
+    st.caption(f"{data['not_discussed']} question(s) were not discussed in any workshop. They are not asked again: "
+               "each becomes an assumption in the proposal and the workshop report once you approve it in tab 2.")
+    if data["assumptions"]:
+        st.dataframe([{"Q": row["question_id"], "Topic": row["topic"], "Question": row["question"],
+                       "Found": ANSWER_STATUS_LABELS.get(row["status"], row["status"]),
+                       "Assumption": row["assumption"], "Approved": "Yes" if row["approved"] else "Not yet"}
+                      for row in data["assumptions"]], hide_index=True, width="stretch",
+                     column_config={"Assumption": st.column_config.TextColumn(width="large")})
+
+
+# Tab 6 ---------------------------------------------------------------------------------------------------------
+
+def render_workshop_summary(document_id: str) -> None:
+    changes = get_json(f"/api/rfps/{document_id}/workshop-changes", "Could not load the summary.")
+    if changes is None:
+        return
+    analysed = [row for row in changes["transcripts"] if row["analysed"]]
+    if not analysed:
+        st.info("Analyse an approved transcript first (tab 1: Analyse requirements and summary).")
+        return
+    for transcript in analysed:
+        date = f" \u00b7 {transcript['meeting_date']}" if transcript.get("meeting_date") else ""
+        with st.expander(f"W{transcript['order']} \u00b7 {transcript['title']}{date}", expanded=len(analysed) == 1):
+            if not transcript["summary"]:
+                st.caption("No summary notes were found in this transcript.")
+            for topic in transcript["summary"]:
+                st.markdown(f"**{escape_html(topic['topic'])}**")
+                for kind, label in NOTE_LABELS.items():
+                    for note in topic.get(kind) or []:
+                        segment = f" ({note['segment']})" if note.get("segment") else ""
+                        st.markdown(f"- *{label}:* {escape_html(note['text'])}{segment}")
+    st.caption("Names are shown restored for you only. The full summary is also in the workshop report (tab 7).")
+
+
+# Tab 7 ---------------------------------------------------------------------------------------------------------
+
+def render_user_stories(document_id: str) -> None:
+    stories = get_json(f"/api/rfps/{document_id}/user-stories", "Could not load the user stories.")
+    if stories is None:
+        return
+    counts = stories["counts"]
+    col_req, col_done, col_stories, col_stale = st.columns(4)
+    col_req.metric("Requirements", counts["requirements"])
+    col_done.metric("With stories", counts["with_stories"])
+    col_stories.metric("User stories", counts["stories"])
+    col_stale.metric("Out of date", counts["out_of_date"])
+    if counts.get("without_story"):
+        st.caption(f"{counts['without_story']} requirement(s) got no story from the model (too vague to test, or a "
+                   "goal rather than a feature); \"Rewrite every story\" asks again.")
+    st.caption(
+        "One or two user stories with acceptance criteria per agreed requirement (non-software items and business "
+        "goals are skipped), written from the requirement wording after the workshops, its approved fit and the "
+        "client's approved answers. Requirements whose wording, fit or answers changed show as out of date and "
+        f"are rewritten on the next run. About one {LLM_NAME} request per six requirements."
+    )
+    col_run, col_all = st.columns(2)
+    written = counts["with_stories"] + counts.get("without_story", 0)
+    if col_run.button("Write user stories" if not written else "Write missing and out-of-date stories",
+                      key=f"stories-start-{document_id}", disabled=not groq_configured or not counts["requirements"]):
+        post_job(f"/api/rfps/{document_id}/user-stories", document_id, "user_stories",
+                 "Could not start the user stories.", {"redo_all": False})
+    if written and col_all.button("Rewrite every story", key=f"stories-all-{document_id}",
+                                                 disabled=not groq_configured):
+        post_job(f"/api/rfps/{document_id}/user-stories", document_id, "user_stories",
+                 "Could not start the user stories.", {"redo_all": True})
+    render_job(document_id, "user_stories")
+    if stories["rows"]:
+        st.dataframe([{
+            "Story": row["story_id"], "Requirement": row["requirement_id"], "Module": row["module"],
+            "User story": f"As a {row['role']}, I want {row['want']}"
+                          + (f", so that {row['so_that']}" if row["so_that"] else ""),
+            "Acceptance criteria": "\n".join(f"- {c}" for c in row["acceptance_criteria"]),
+        } for row in stories["rows"]], hide_index=True, width="stretch",
+            column_config={"User story": st.column_config.TextColumn(width="large"),
+                           "Acceptance criteria": st.column_config.TextColumn(width="large")})
+
+    st.markdown("#### Exports")
+    st.caption("Exports restore the original names: they are local documents for your team and the client. The "
+               "workshop report holds the summary, the answers, the assumptions, the requirement changes, the "
+               "contradictions and, as an annexure, the requirement compliance matrix after the workshops; it uses "
+               "the proposal's Word template.")
+    columns = st.columns(3)
+    exports = [("workshop-report.docx", "Workshop report (.docx)", DOCX_MIME),
+               ("user-stories.docx", "Requirements & user stories (.docx)", DOCX_MIME),
+               ("user-stories.csv", "User stories (.csv)", CSV_MIME)]
+    for column, (path, label, mime) in zip(columns, exports):
+        if column.button(f"Prepare {label}", key=f"prepare-{path}-{document_id}"):
+            try:
+                response = requests.get(f"{API_URL}/api/rfps/{document_id}/{path}", timeout=120)
+                response.raise_for_status()
+                st.session_state[f"export-{path}-{document_id}"] = response.content
+            except requests.RequestException as error:
+                st.error(f"Could not build the export: {error}")
+        content = st.session_state.get(f"export-{path}-{document_id}")
+        if content:
+            column.download_button(f"Download {label}", content, file_name=path, mime=mime,
+                                   key=f"download-{path}-{document_id}")
 
 
 st.set_page_config(page_title="RFP Intake | Odoo Consulting", page_icon="\U0001f4c4", layout="wide")

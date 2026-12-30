@@ -175,10 +175,11 @@ def test_documents_restore_names_highlight_placeholders_and_split_pricing():
     assert set(documents) == {"proposal", "commercial"}
     text = _text(documents["proposal"])
     assert "We propose Odoo for Acme GmbH." in text and "[ORG_1]" not in text
-    assert "1. Summary for Acme GmbH" in text and "Ask Acme GmbH about scope." in text
+    assert "1. Summary for Acme GmbH" in text
+    # Review notes are shown in the app next to the download, never in the client's document.
+    assert "Ask Acme GmbH about scope." not in text and "Internal review notes" not in text
     bold = [run.text for p in Document(io.BytesIO(documents["proposal"])).paragraphs for run in p.runs if run.bold]
     assert "Fast" in bold and "**" not in text
-    assert "Internal review notes" in text
     assert "We are an Odoo partner." in text
     assert "Prices are provided in a separate commercial document." in text
     assert "[To be provided: Client references" in text  # empty library entry
@@ -361,6 +362,38 @@ def test_review_notes_catch_currency_rate_and_edition_conflicts():
     assert "Edition is Community, but 1 answer(s) rely on Enterprise features: R1" in notes
 
 
+def test_bundled_support_text_carries_the_amc_prices_and_they_render_as_a_table():
+    from pathlib import Path
+
+    from docx.oxml.ns import qn
+
+    library = json.loads((Path(pr.__file__).parent / "defaults" / "company_library.json").read_text(encoding="utf-8"))
+    support = library["support"]
+    assert "3,50,000 INR per year" in support and "1,400 INR per hour" in support
+    document = Document()
+    pr._rich_text(document, support, 1)
+    rows = [[cell.text for cell in row.cells] for row in document.tables[0].rows]
+    assert rows[0] == ["Package validity", "Hours per pack", "Cost (INR)"]
+    assert rows[1][:2] == ["6 months", "500"] and rows[2][:2] == ["1 year", "1,100"]
+    # A short table stays on one page: header repeats, rows do not split, every row but the last keeps with next.
+    table_rows = document.tables[0].rows
+    assert table_rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
+    assert all(row._tr.trPr.find(qn("w:cantSplit")) is not None for row in table_rows)
+    keeps = [row.cells[0].paragraphs[0].paragraph_format.keep_with_next for row in table_rows]
+    assert keeps == [True, True, None]
+
+
+def test_review_notes_flag_library_prices_in_another_currency():
+    outline = pr.default_outline()
+    library = {"support": "Annual maintenance fee: 3,50,000 INR per year.", "terms": "Billed at 1,400 INR per hour."}
+    notes = "\n".join(pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written={},
+                                      library=library, settings={"currency": "EUR"}, licence=None))
+    assert "quotes prices in INR" in notes and "prices in EUR" in notes and "Support and warranty" in notes
+    same = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written={},
+                           library=library, settings={"currency": "INR"}, licence=None)
+    assert not any("quotes prices in" in note for note in same)
+
+
 def test_cover_lists_who_prepared_it():
     content = pr.build_documents(_inputs(pr.default_outline(), company_name="Ahex",
                                          settings={"prepared_by": "A. Person\nSales lead"}))["proposal"]
@@ -451,7 +484,8 @@ def test_company_structure_places_the_rfps_requests_in_the_blueprint():
     # RFP-specific chapters follow the company's chapters; annexes are lettered and come last.
     assert titles[6] == ("7", "Signed declaration")
     assert titles[7] == ("", "Annexure A: Requirement Compliance Matrix")
-    assert titles[8] == ("", "Annexure B: Clarifications requested")  # core block the blueprint lacked
+    # The clarifications the blueprint lacks are not added: the client questions have their own export.
+    assert len(titles) == 8
     summary = outline["sections"][1]
     assert summary["request_ids"] == ["REQ-1"] and "Describe the client's goals" in summary["brief"]
     assert outline["sections"][4]["request_ids"] == ["REQ-3"]
@@ -460,6 +494,138 @@ def test_company_structure_places_the_rfps_requests_in_the_blueprint():
     assert outline["rules"]["separate_pricing"] is False and outline["rules"]["currency"] == "EUR"
     assert pr.PRICING_NOTE not in outline["notes"] and outline["rule_ids"] == ["REQ-9"]
     assert outline["source"] == "company"
+
+
+def test_bundled_blueprint_keeps_long_tables_out_of_the_proposal():
+    from pathlib import Path
+
+    blueprint = json.loads((Path(pr.__file__).parent / "defaults" / "proposal_blueprint.json").read_text("utf-8"))
+    blocks = {block for section in blueprint["sections"] for block in section["blocks"]}
+    assert not blocks & {"requirement_response", "clarifications", "customisations"}
+    listed = [s["title"] for s in blueprint["sections"] if s.get("toc_sections", True)]
+    assert listed == ["Executive Summary", "Scope of Work", "Our Implementation Methodology", "Notes",
+                      "Annual Maintenance Support"]
+    # An RFP that asks for a compliance list or customisations gets a note and the scope chapter, not annexures.
+    rfp = {"sections": [
+        {"number": "1", "title": "Bidder responses", "blocks": ["requirement_response"], "refs": [],
+         "request_ids": ["REQ-115"], "brief": ""},
+        {"number": "2", "title": "Custom work", "blocks": ["customisations"], "refs": [], "request_ids": ["REQ-7"],
+         "brief": ""},
+    ], "rules": pr._Rules().model_dump(), "notes": [], "rule_ids": []}
+    outline = pr.company_outline(blueprint, rfp)
+    titles = [section["title"] for section in outline["sections"]]
+    assert not any("Annexure" in title or "Requirement Compliance" in title for title in titles)
+    assert any("REQ-115" in note and "Excel" in note for note in outline["notes"])
+    scope = next(section for section in outline["sections"] if section["title"] == "Scope of Work")
+    assert scope["request_ids"] == ["REQ-7"]
+    assert outline["sections"][0]["toc_sections"] is False and "toc_sections" not in outline["sections"][1]
+    # The RFP's "offer document" chapter is this proposal; an appendix our RFP structure added gets no note.
+    rfp["notes"] = ["REQ-114 was not placed in the RFP's structure; it was added as its own section."]
+    rfp["sections"] += [
+        {"number": "", "title": "Offer document of the supplier", "blocks": ["rfp_specific"], "refs": [],
+         "request_ids": ["REQ-114"], "brief": "Offer document of the supplier"},
+        {"number": "", "title": "Appendix: Clarifications requested", "blocks": ["clarifications"], "refs": [],
+         "request_ids": [], "brief": ""},
+    ]
+    outline = pr.company_outline(blueprint, rfp)
+    assert "Offer document of the supplier" not in [section["title"] for section in outline["sections"]]
+    assert any("REQ-114" in note and "this proposal itself" in note for note in outline["notes"])
+    assert not any("clarifications" in note for note in outline["notes"])
+    assert not any("REQ-114 was not placed" in note for note in outline["notes"])
+
+
+def test_gaps_read_as_what_is_built():
+    assert pr.to_build([
+        "No documented mapping to cost centres, cost elements, and internal orders.",
+        "Timestamped audit trail for approvals is not documented in the provided passages.",
+        "The passages do not document end-to-end coverage for Sales and Projects.",
+        "No passage explicitly ties approval logging to purchase orders.",
+        "No feature for maintaining a customer communication history within Odoo.",
+        "Support window is only implied through working hours, not explicitly stated here.",
+        "Substitute part handling.",
+    ]) == ("Mapping to cost centres, cost elements, and internal orders; Timestamped audit trail for approvals; "
+           "End-to-end coverage for Sales and Projects; Approval logging to purchase orders; Maintaining a customer "
+           "communication history within Odoo; Support window is only implied through working hours; "
+           "Substitute part handling.")
+    assert pr.to_build([]) == "" and pr.to_build(["   "]) == ""
+
+
+def test_compliance_matrix_rows_and_excel():
+    from openpyxl import load_workbook
+
+    items = [approved("r1", "standard", "General ledger for [ORG_1]"),
+             approved("r2", "partial", "Dealer incentive", gaps=["No documented slab engine in the passages."])]
+    rows = pr.compliance_rows(items, {}, {"[ORG_1]": "Acme"})
+    assert rows[0][:3] == [1, "General ledger for Acme", "Standard"] and rows[0][3] == pr.app_label("accounting")
+    assert rows[1][4].endswith("To build: Slab engine.") and "R2" not in rows[1][1]
+    sheet = load_workbook(io.BytesIO(pr.compliance_xlsx(rows, title="Sample RFP"))).active
+    assert sheet["A1"].value == "Requirement compliance matrix \u2014 Sample RFP"
+    assert [cell.value for cell in sheet[2]] == pr.COMPLIANCE_HEADERS
+    assert sheet["B3"].value == "General ledger for Acme" and sheet.freeze_panes == "A3"
+
+
+def test_brief_chapters_list_only_themselves_in_the_contents():
+    document = Document()
+    marker = document.add_paragraph("contents")
+    profile = document.add_heading("1. Company Profile", 1)
+    document.add_heading("At a glance", 2)
+    document.add_heading("2. Executive Summary", 1)
+    document.add_heading("Purpose", 2)
+    entries = pr._number_headings(document, marker, (), {profile._p})
+    assert [text for _level, text, _p in entries] == ["1. Company Profile", "2. Executive Summary", "2.1 Purpose"]
+    assert "1.1 At a glance" in [p.text for p in document.paragraphs]  # still numbered in the body
+
+
+def test_tall_diagrams_are_scaled_to_share_a_page():
+    import pymupdf
+    from docx.shared import Inches
+
+    tall = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 400), False).tobytes("png")
+    document = Document()
+    pr._picture(document, tall, "First", max_height=pr.DIAGRAM_MAX_HEIGHT)
+    pr._picture(document, tall, "Second")
+    first, second = document.inline_shapes
+    assert first.height <= Inches(pr.DIAGRAM_MAX_HEIGHT) < second.height
+
+
+def test_rupees_use_indian_grouping_and_captions_stay_with_their_diagram():
+    assert pr._money(5300260, "INR", "x") == "53,00,260 INR" and pr._money(300000, "INR", "x") == "3,00,000 INR"
+    assert pr._money(999, "INR", "x") == "999 INR" and pr._money(5300260, "EUR", "x") == "5,300,260 EUR"
+    import pymupdf
+
+    image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 100), False).tobytes("png")
+    document = Document()
+    pr._picture(document, image, "Solution architecture")
+    picture, caption = document.paragraphs[-2:]
+    assert picture.paragraph_format.keep_with_next and caption.text == "Solution architecture"
+
+
+def test_chosen_modules_are_proposed_apps_and_unpriced_ones_are_noted():
+    items = [approved("r1", "standard", "Payslips", apps=["payroll"])]
+    modules = [{"app": "payroll", "label": "Payroll", "hours": 20.0},
+               {"app": "field_service", "label": "Field Service", "hours": 0.0}]
+    facts = pr.build_facts(items, [], None, [], "18.0", in_scope=modules)
+    assert facts["odoo_apps"] == {"Payroll": 1, "Field Service": 0}
+    outline = {"sections": [{"number": "1", "title": "Scope of Work", "blocks": ["module_scope"], "refs": [],
+                             "request_ids": [], "brief": ""}], "rules": pr._Rules().model_dump(), "notes": []}
+    notes = "\n".join(pr.review_notes(outline=outline, items=items, requirements=[], summary=None, written={},
+                                      library={}, settings={"modules": ["payroll", "field_service"]}, licence=None,
+                                      modules=modules))
+    assert "no estimated hours" in notes and "Field Service" in notes and "Payroll." not in notes
+
+
+def test_review_notes_name_modules_from_one_shared_requirement():
+    items = [approved("r1", "standard", "Authorisation", apps=["users", "point_of_sale"]),
+             approved("r2", "standard", "Payslips", apps=["payroll"])]
+    modules = [{"app": "point_of_sale", "label": "Point of Sale"}, {"app": "payroll", "label": "Payroll"}]
+    outline = {"sections": [{"number": "1", "title": "Scope of Work", "blocks": ["module_scope"], "refs": [],
+                             "request_ids": [], "brief": ""}], "rules": pr._Rules().model_dump(), "notes": []}
+    notes = "\n".join(pr.review_notes(outline=outline, items=items, requirements=[], summary=None,
+                                      written={}, library={}, settings={}, licence=None, modules=modules))
+    assert "Point of Sale (R1)" in notes and "Payroll (" not in notes
+    chosen = pr.review_notes(outline=outline, items=items, requirements=[], summary=None, written={},
+                             library={}, settings={"modules": ["payroll"]}, licence=None, modules=modules[1:])
+    assert not any("one requirement which also names" in note for note in chosen)
 
 
 def test_modules_in_scope_leave_out_platform_and_covered_apps_in_business_order():
@@ -560,9 +726,23 @@ def test_company_draft_has_modules_with_features_and_images_and_no_internal_ids(
     assert ["#", "Requirement", "Response", "Odoo apps", "Remarks"] in headers
     assert ["#", "Requirement", "Type", "Gap in standard Odoo"] in headers
     assert "R1" not in text and "Page 3" not in text
-    # Table of contents field, updated when Word opens the file; the internal notes come last.
-    assert 'TOC \\o "1-2"' in document.element.body.xml and "updateFields" in document.settings.element.xml
-    assert text.index("Internal review notes") > text.index("Annexure A")
+    # Table of contents field with the entries already written in. It is not updated on open: after Protected
+    # View Word would update it before laying out the pages and number every entry 1. Without a PDF renderer the
+    # entries have no page numbers (and no dot leader).
+    body = document.element.body.xml
+    assert 'TOC \\o "1-3"' in body and "updateFields" not in document.settings.element.xml
+    assert 'w:dirty' not in body
+    paragraphs = [paragraph.text for paragraph in document.paragraphs]
+    toc_at = paragraphs.index("Table of Contents")
+    assert paragraphs[toc_at + 1] == "1. Company Profile"
+    entries = paragraphs[toc_at + 1:paragraphs.index("1. Company Profile", toc_at + 2)]
+    assert "Annexure A: Requirement Compliance Matrix" in entries
+    assert not any("Internal review notes" in entry or pr._PAGE_PLACEHOLDER in entry for entry in entries)
+    # Modules are listed under their chapter section, numbered like it (4.2.1 ...).
+    crm = next(entry for entry in entries if entry.endswith("Customer Relationship Management"))
+    import re
+    assert re.match(r"^\d+\.\d+\.1 Customer", crm)
+    assert any(p.text == crm and p.style.name == "Heading 3" for p in document.paragraphs)
 
 
 def test_project_plan_table_has_no_effort_column():
@@ -588,8 +768,8 @@ def test_feature_lists_written_by_the_model_are_parsed_and_requested_per_missing
 def test_chapters_without_content_of_their_own_are_left_out_and_numbers_close_up():
     assert not pr.has_words("[ORG_27]") and not pr.has_words(" [ORG_1], [PERSON_2] ") and pr.has_words("Offer")
     rfp = {"sections": [
-        {"number": "8", "title": "Complete Offer Document", "blocks": ["rfp_specific"], "refs": [],
-         "request_ids": ["REQ-114"], "brief": "Combine all above sections into one offer document"},
+        {"number": "8", "title": "Supplementary Documents", "blocks": ["rfp_specific"], "refs": [],
+         "request_ids": ["REQ-114"], "brief": "Any further documents the bidder wishes to add"},
         {"number": "", "title": "[ORG_27]", "blocks": ["rfp_specific"], "refs": [], "request_ids": ["REQ-117"],
          "brief": "[ORG_27]"},
         {"number": "9", "title": "Declaration", "blocks": ["rfp_specific"], "refs": [], "request_ids": ["REQ-120"],
@@ -598,17 +778,17 @@ def test_chapters_without_content_of_their_own_are_left_out_and_numbers_close_up
     outline = pr.company_outline(BLUEPRINT, rfp)
     titles = [section["title"] for section in outline["sections"]]
     assert "[ORG_27]" not in titles and any("has no content of its own" in note for note in outline["notes"])
-    offer = titles.index("Complete Offer Document")
+    offer = titles.index("Supplementary Documents")
     declaration = titles.index("Declaration")
     written = {f"{offer}:rfp_specific": {"text": "NONE", "flags": []},
                f"{declaration}:rfp_specific": {"text": "[To be provided: signed declaration]", "flags": []}}
     assert pr.omitted_sections(outline, written) == {offer}
     text = _text(pr.build_documents(_inputs(outline, written=written))["proposal"])
-    assert "Complete Offer Document" not in text.split("Internal review notes")[0]
+    assert "Supplementary Documents" not in text
     assert f"{offer + 1}. Declaration" in text  # numbered as if the declined chapter were never there
     notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written,
                             library={}, settings={}, licence=None)
-    assert any("Complete Offer Document" in note and "REQ-114" in note and "left out" in note for note in notes)
+    assert any("Supplementary Documents" in note and "REQ-114" in note and "left out" in note for note in notes)
     # A chapter the RFP did not place is noted as added, unless it was then left out: never both.
     outline["notes"].append("REQ-114 was not placed in the RFP's structure; it was added as its own section.")
     notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written,
@@ -886,12 +1066,74 @@ def test_an_empty_rfp_chapter_names_the_chapter_not_the_internal_block():
     assert "no other block covers" not in text
 
 
-def test_review_notes_start_a_page_without_an_empty_break_paragraph():
-    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline()))["proposal"]))
+def _fake_renderer(calls: list):
+    """A PDF renderer stand-in: every heading on its own page from page 3, with a bookmark per heading."""
+    import pymupdf
+
+    def render(content: bytes) -> bytes:
+        calls.append(content)
+        document = Document(io.BytesIO(content))
+        headings = [p.text for p in document.paragraphs
+                    if p.style is not None and p.style.name in ("Heading 1", "Heading 2", "Heading 3") and p.text]
+        pdf = pymupdf.open()
+        for _ in range(len(headings) + 2):
+            pdf.new_page()
+        pdf.set_toc([[1, heading, position + 3] for position, heading in enumerate(headings)])
+        return pdf.tobytes()
+
+    return render
+
+
+def test_sub_sections_are_numbered_and_the_contents_get_page_numbers_from_the_rendered_pdf():
+    outline = pr.default_outline()
+    index = next(i for i, s in enumerate(outline["sections"]) if s["blocks"] == ["executive_summary"])
+    steps = next(i for i, s in enumerate(outline["sections"]) if s["blocks"] == ["business_understanding"])
+    written = {f"{index}:executive_summary": {"text": "### Purpose of the project\nWhy.\n\n### Conclusion\nDone.",
+                                              "flags": []},
+               f"{steps}:business_understanding": {"text": "### Step 1: Analysis\nWorkshops.\n\n### Training\nUsers.",
+                                                   "flags": []}}
+    library = {"company_profile": "We are an Odoo partner."}
+    calls: list = []
+    documents = pr.build_documents(_inputs(outline, written=written, library=library),
+                                   render_pdf=_fake_renderer(calls))
+    assert len(calls) == 2 and documents["proposal_pdf"].startswith(b"%PDF")  # laid out, then rendered numbered
+    document = Document(io.BytesIO(documents["proposal"]))
     paragraphs = document.paragraphs
-    index = next(i for i, p in enumerate(paragraphs) if p.text.startswith("Internal review notes"))
-    assert paragraphs[index].paragraph_format.page_break_before
-    assert 'w:br w:type="page"' not in paragraphs[index - 1]._p.xml
+    chapter = next(p.text for p in paragraphs if p.style.name == "Heading 1" and "executive summary" in p.text.lower())
+    number = chapter.split(".")[0]
+    headings = [p.text for p in paragraphs if p.style.name == "Heading 3"]
+    assert f"{number}.1 Purpose of the project" in headings and f"{number}.2 Conclusion" in headings
+    # A chapter that numbers its own sections ("Step 1") gets no extra numbers, not even on "Training".
+    assert "Step 1: Analysis" in headings and "Training" in headings
+    toc_at = next(i for i, p in enumerate(paragraphs) if p.text == "Table of Contents")
+    entries = []
+    for paragraph in paragraphs[toc_at + 1:]:
+        if paragraph.style.name.startswith("Heading"):
+            break
+        entries.append(paragraph.text)
+    # Every entry: its text, a tab with a dot leader, and the page the renderer put the heading on (from page 3).
+    all_headings = [p.text for p in paragraphs if p.style.name in ("Heading 1", "Heading 2", "Heading 3")]
+    for entry in entries:
+        title, page = entry.rsplit("\t", 1)
+        assert int(page) == all_headings.index(title) + 3
+    assert any(entry.startswith(f"{number}.1 Purpose of the project\t") for entry in entries)
+    assert 'w:leader="dot"' in paragraphs[toc_at + 1]._p.xml
+
+
+def test_without_a_renderer_the_contents_have_no_page_numbers():
+    assert pr.build_documents(_inputs(pr.default_outline()), render_pdf=lambda content: None).get(
+        "proposal_pdf") is None
+    document = Document(io.BytesIO(pr.build_documents(_inputs(pr.default_outline()))["proposal"]))
+    toc_at = next(i for i, p in enumerate(document.paragraphs) if p.text == "Table of Contents")
+    assert "\t" not in document.paragraphs[toc_at + 1].text
+
+
+def test_page_matching_follows_document_order():
+    from api import page_layout
+
+    headings = [("1. Scope", 3), ("Sales", 4), ("2. Plan", 6), ("Sales", 7)]
+    assert page_layout.match_pages(["1. Scope", "Sales", "2. Plan", "Sales", "Missing"], headings) == [
+        3, 4, 6, 7, None]
 
 
 def test_remark_verbs_agree_with_the_odoo_documentation():
@@ -966,3 +1208,24 @@ def test_a_consultant_note_on_a_partial_row_is_the_whole_remark():
 
 def _matrix_rows(item: dict) -> str:
     return _text(pr.build_documents(_inputs(pr.default_outline(), items=[item]))["proposal"])
+
+
+def test_passage_wording_never_glues_words_to_the_odoo_documentation():
+    assert pr.client_wording("No passage explicitly mentions purchase approval timestamps.") == \
+        "Nothing in the Odoo documentation explicitly mentions purchase approval timestamps."
+    assert pr.client_wording("No passages mention payroll.") == "Nothing in the Odoo documentation mentions payroll."
+    assert pr.client_wording("These passages show stock moves.") == "The Odoo documentation shows stock moves."
+    assert pr.client_wording("The payroll passages cover it.") == "The Odoo documentation on payroll covers it."
+    for text in ("No passage covers it; these passages and the payroll passages do not.",):
+        assert "Nothe" not in pr.client_wording(text) and "thesethe" not in pr.client_wording(text)
+
+
+def test_workshop_clarifications_read_as_outcomes_without_placeholder_wording():
+    inputs = _inputs(pr.default_outline())
+    inputs.summary["workshop_clarifications"] = [
+        {"topic": "HR", "question": "Which master?", "answer": "SuccessFactors.", "outcome": "confirmed",
+         "assumption": "The remaining details will be confirmed in the analysis."}]
+    text = _text(pr.build_documents(inputs)["proposal"])
+    assert "11. Clarifications and Workshop Outcomes" in text and "Clarifications requested" not in text
+    assert "Confirmed: SuccessFactors. The remaining details will be confirmed in the analysis." in text
+    assert "(assumed:" not in text
