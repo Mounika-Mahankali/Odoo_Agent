@@ -220,6 +220,8 @@ def initialize_database() -> None:
         )
         # Requirement findings and the workshop summary of each transcript.
         connection.execute("ALTER TABLE rfp_workshop_results ADD COLUMN IF NOT EXISTS analysis JSONB")
+        # The workshop round a transcript belongs to (NULL: round 1, from before rounds existed).
+        connection.execute("ALTER TABLE rfp_transcripts ADD COLUMN IF NOT EXISTS workshop_round INTEGER")
         # Background jobs run inside the API process; any left running were cut off by a restart.
         connection.execute(
             """UPDATE rfp_jobs SET status = 'failed', message = 'Interrupted by an API restart. Start it again.',
@@ -802,7 +804,7 @@ def save_library(entries: dict[str, str]) -> None:
 
 TRANSCRIPT_DIR = UPLOAD_DIR / "transcripts"
 _TRANSCRIPT_SUMMARY = """id, rfp_id, original_name, extension, size_bytes, uploaded_at, title, meeting_date, speakers,
-    status, approved_at, jsonb_array_length(segments) AS segment_count"""
+    status, approved_at, jsonb_array_length(segments) AS segment_count, COALESCE(workshop_round, 1) AS workshop_round"""
 
 
 def transcript_storage_key(transcript_id: str, original_name: str, extension: str) -> str:
@@ -816,13 +818,13 @@ def insert_transcript(record: dict[str, Any]) -> dict[str, Any]:
         inserted = connection.execute(
             """INSERT INTO rfp_transcripts
                (id, rfp_id, original_name, extension, size_bytes, sha256, uploaded_at, storage_key, title,
-                meeting_date, segments, speakers)
+                meeting_date, segments, speakers, workshop_round)
                VALUES (%(id)s, %(rfp_id)s, %(original_name)s, %(extension)s, %(size_bytes)s, %(sha256)s,
                        %(uploaded_at)s, %(storage_key)s, %(title)s, %(meeting_date)s, %(segments)s::jsonb,
-                       %(speakers)s::jsonb)
+                       %(speakers)s::jsonb, %(workshop_round)s)
                ON CONFLICT (rfp_id, sha256) DO NOTHING
                RETURNING id""",
-            {**record, "segments": json.dumps(record["segments"], ensure_ascii=False),
+            {"workshop_round": None, **record, "segments": json.dumps(record["segments"], ensure_ascii=False),
              "speakers": json.dumps(record["speakers"], ensure_ascii=False)},
         ).fetchone()
         if inserted:
@@ -862,6 +864,12 @@ def approve_transcript(
             (json.dumps(segments, ensure_ascii=False), json.dumps(redaction_map, ensure_ascii=False),
              json.dumps(keep_terms, ensure_ascii=False), transcript_id),
         )
+
+
+def set_transcript_round(rfp_id: str, transcript_id: str, workshop_round: int) -> None:
+    with connect() as connection:
+        connection.execute("UPDATE rfp_transcripts SET workshop_round = %s WHERE rfp_id = %s AND id = %s",
+                           (workshop_round, rfp_id, transcript_id))
 
 
 def delete_transcript(rfp_id: str, transcript_id: str) -> str | None:
@@ -934,7 +942,8 @@ def approved_transcripts(rfp_id: str) -> list[dict[str, Any]]:
     """Approved transcripts in meeting order with their placeholder maps and approved text."""
     with connect() as connection:
         return connection.execute(
-            """SELECT id, title, original_name, meeting_date, redaction_map, approved_segments
+            """SELECT id, title, original_name, meeting_date, redaction_map, approved_segments,
+                      COALESCE(workshop_round, 1) AS workshop_round
                FROM rfp_transcripts WHERE rfp_id = %s AND status = 'approved'
                ORDER BY meeting_date NULLS LAST, uploaded_at""",
             (rfp_id,),

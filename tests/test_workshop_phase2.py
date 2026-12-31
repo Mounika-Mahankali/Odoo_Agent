@@ -59,7 +59,7 @@ def test_review_rows_flag_answers_that_changed_since_the_decision():
     stored = wr.save_answer_reviews({}, [{"question_id": "Q-001", "status": "approved", "answer": " Twelve  users. ",
                                           "assumption": ""}], rows)
     assert stored["Q-001"] == {"status": "approved", "answer": "Twelve users.", "assumption": "",
-                               "based_on": "Twelve users."}
+                               "needs_clarity": False, "based_on": "Twelve users."}
     reviewed = wr.answer_review_rows(rows, stored)
     assert reviewed[0]["review"]["changed_since_review"] is False
     assert reviewed[1]["review"]["status"] == "pending" and reviewed[1]["review"]["assumption"]

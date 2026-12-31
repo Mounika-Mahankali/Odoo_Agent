@@ -72,7 +72,7 @@ def test_outline_keeps_rfp_structure_and_adds_what_is_missing():
     assert any("REQ-092" in note for note in outline["notes"])
     # Core blocks the RFP did not ask for are appended as appendices.
     assert {"Appendix: Requirement compliance matrix", "Appendix: Assumptions and exclusions",
-            "Appendix: Clarifications requested"} <= set(titles)
+            "Appendix: Open clarifications"} <= set(titles)
     assert outline["rules"]["currency"] == "INR" and outline["rules"]["separate_pricing"] is True
 
 
@@ -484,8 +484,8 @@ def test_company_structure_places_the_rfps_requests_in_the_blueprint():
     # RFP-specific chapters follow the company's chapters; annexes are lettered and come last.
     assert titles[6] == ("7", "Signed declaration")
     assert titles[7] == ("", "Annexure A: Requirement Compliance Matrix")
-    # The clarifications the blueprint lacks are not added: the client questions have their own export.
-    assert len(titles) == 8
+    # The open questions the blueprint lacks become the last annexure.
+    assert titles[8] == ("", "Annexure B: Open clarifications") and len(titles) == 9
     summary = outline["sections"][1]
     assert summary["request_ids"] == ["REQ-1"] and "Describe the client's goals" in summary["brief"]
     assert outline["sections"][4]["request_ids"] == ["REQ-3"]
@@ -514,7 +514,9 @@ def test_bundled_blueprint_keeps_long_tables_out_of_the_proposal():
     ], "rules": pr._Rules().model_dump(), "notes": [], "rule_ids": []}
     outline = pr.company_outline(blueprint, rfp)
     titles = [section["title"] for section in outline["sections"]]
-    assert not any("Annexure" in title or "Requirement Compliance" in title for title in titles)
+    assert not any("Requirement Compliance" in title for title in titles)
+    # The only annexure is the questions still open for the client.
+    assert [title for title in titles if "Annexure" in title] == ["Annexure A: Open clarifications"]
     assert any("REQ-115" in note and "Excel" in note for note in outline["notes"])
     scope = next(section for section in outline["sections"] if section["title"] == "Scope of Work")
     assert scope["request_ids"] == ["REQ-7"]
@@ -527,7 +529,11 @@ def test_bundled_blueprint_keeps_long_tables_out_of_the_proposal():
         {"number": "", "title": "Appendix: Clarifications requested", "blocks": ["clarifications"], "refs": [],
          "request_ids": [], "brief": ""},
     ]
+    rfp["sections"].append({"number": "3", "title": "Questions of the bidder", "blocks": ["clarifications"],
+                            "refs": [], "request_ids": ["REQ-120"], "brief": ""})
     outline = pr.company_outline(blueprint, rfp)
+    annex = next(section for section in outline["sections"] if section["blocks"] == ["clarifications"])
+    assert annex["title"] == "Annexure A: Open clarifications" and annex["request_ids"] == ["REQ-120"]
     assert "Offer document of the supplier" not in [section["title"] for section in outline["sections"]]
     assert any("REQ-114" in note and "this proposal itself" in note for note in outline["notes"])
     assert not any("clarifications" in note for note in outline["notes"])
@@ -1220,12 +1226,69 @@ def test_passage_wording_never_glues_words_to_the_odoo_documentation():
         assert "Nothe" not in pr.client_wording(text) and "thesethe" not in pr.client_wording(text)
 
 
-def test_workshop_clarifications_read_as_outcomes_without_placeholder_wording():
+def test_open_clarifications_list_only_what_is_still_open_after_the_workshops():
     inputs = _inputs(pr.default_outline())
     inputs.summary["workshop_clarifications"] = [
         {"topic": "HR", "question": "Which master?", "answer": "SuccessFactors.", "outcome": "confirmed",
-         "assumption": "The remaining details will be confirmed in the analysis."}]
+         "assumption": ""}]
+    inputs.summary["open_clarifications"] = {"state": "draft", "stale": 0, "rows": [
+        {"topic": "Attendance", "question": "Which biometric source feeds BioTime?"}]}
     text = _text(pr.build_documents(inputs)["proposal"])
-    assert "11. Clarifications and Workshop Outcomes" in text and "Clarifications requested" not in text
-    assert "Confirmed: SuccessFactors. The remaining details will be confirmed in the analysis." in text
-    assert "(assumed:" not in text
+    assert "11. Open clarifications" in text and pr.CLARIFICATIONS_INTRO in text
+    assert "Which biometric source feeds BioTime?" in text and "Which master?" not in text
+    assert pr.version_snapshot(inputs)["open_questions"] == 1
+    # Nothing left to ask: the annexure (and its contents entry) is left out, unless an RFP chapter asked for it;
+    # not drafted yet: a placeholder the review notes explain.
+    inputs.summary["open_clarifications"] = {"state": "closed", "stale": 0, "rows": []}
+    text = _text(pr.build_documents(inputs)["proposal"])
+    assert "Open clarifications" not in text and pr.CLARIFICATIONS_CLOSED not in text
+    assert "Which biometric" not in text
+    assert pr.version_snapshot(inputs)["open_questions"] == 0
+    asked = next(section for section in inputs.outline["sections"] if section["blocks"] == ["clarifications"])
+    asked["request_ids"] = ["REQ-120"]
+    assert pr.CLARIFICATIONS_CLOSED in _text(pr.build_documents(inputs)["proposal"])
+    asked["request_ids"] = []
+    inputs.summary["open_clarifications"] = {"state": "not_checked", "stale": 0, "rows": []}
+    assert pr.CLARIFICATIONS_NOT_CHECKED in _text(pr.build_documents(inputs)["proposal"])
+
+
+def test_an_exclusion_of_an_included_service_is_left_out_and_noted():
+    text = ("### Assumptions\n- The client provides data.\n### Exclusions\n"
+            "- End-user training, UAT support, go-live support, and project management are excluded from the scope "
+            "unless explicitly included in the final agreement.\n"
+            "- Training beyond the agreed key users is excluded.\n"
+            "- No bespoke BI tool is introduced.\n")
+    kept, dropped = pr.drop_included_service_exclusions(text)
+    assert dropped == ["End-user training, UAT support, go-live support, and project management are excluded from "
+                       "the scope unless explicitly included in the final agreement."]
+    assert "Training beyond the agreed key users" in kept and "bespoke BI" in kept and "client provides" in kept
+    # An assumption about the same services is not an exclusion and stays.
+    assert pr.drop_included_service_exclusions("### Assumptions\n- The client joins the UAT.\n")[1] == []
+
+
+def test_diagram_systems_leave_out_platform_functions_and_merge_repeats():
+    outline = pr.company_outline(BLUEPRINT, pr.default_outline())
+    request_id = f"{pr.diagram_home(outline)[0]}:integration_systems"
+    written = {request_id: {"flags": [], "text": (
+        "Tally :: financial and accounting data\n"
+        "SAP SuccessFactors :: employee master data\n"
+        "SAP Marketing Cloud, SuccessFactors :: business data for transition\n"
+        "Payment gateway / Bank portal :: payments\n"
+        "Cloud hosting services :: backup, recovery, access administration\n"
+        "Encryption services :: data encryption in transit and at rest\n"
+        "Odoo :: everything\n")}}
+    kept, dropped = pr.integration_systems(outline, written)
+    assert kept == [("Tally", "financial and accounting data"), ("SAP SuccessFactors", "employee master data"),
+                    ("SAP Marketing Cloud", "business data for transition"), ("Payment gateway", "payments"),
+                    ("Bank portal", "payments")]
+    assert dropped == ["Cloud hosting services", "Encryption services"]
+    notes = pr.review_notes(outline=outline, items=[], requirements=[], summary=None, written=written, library={},
+                            settings={}, licence=None)
+    assert any("part of the hosting platform" in note and "Encryption services" in note for note in notes)
+    # A more specific name that comes later replaces the shorter one, keeping its data when it has none.
+    later = {request_id: {"flags": [], "text": "SuccessFactors :: employee codes\nSAP SuccessFactors\n"}}
+    assert pr.integration_details(outline, later) == [("SAP SuccessFactors", "employee codes")]
+    # A placeholder can stand for two systems: the list is cleaned after the names are restored.
+    redacted = {request_id: {"flags": [], "text": "SAP SuccessFactors :: employee codes\n[ORG_17] :: transition\n"}}
+    assert pr.integration_names(outline, redacted, {"[ORG_17]": "SAP Marketing Cloud, SuccessFactors"}) == [
+        "SAP SuccessFactors", "SAP Marketing Cloud"]

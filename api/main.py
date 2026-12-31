@@ -24,7 +24,7 @@ from api import (
     effort_estimate, embeddings, extraction, llm, odoo_catalog, odoo_classify, odoo_search, page_layout, pdf_template,
     proposal,
     requirements_extraction, storage, transcript_intake, workshop_analysis, workshop_answers, workshop_outputs,
-    workshop_review,
+    workshop_review, workshop_rounds,
 )
 
 
@@ -1121,6 +1121,9 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
         excluded = [item for item in items if effort_estimate.is_excluded(item)]
         items = [item for item in items if not effort_estimate.is_excluded(item)]
         summary = _estimate_summary(record, items)
+        open_clarifications = _open_clarifications(document_id, record)
+        if summary is not None and open_clarifications is not None:
+            summary["open_clarifications"] = open_clarifications
         plan = proposal.phase_plan(summary, float(settings["team_size"])) if summary else []
         names = _app_names()
         modules = proposal.modules_in_scope(items, summary, _app_sections(), settings.get("modules") or [], names)
@@ -1185,6 +1188,7 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
                          "out: " + ", ".join(str(item.get("requirement_id")) for item in excluded))
         if settings.get("client_name_guessed"):
             notes.insert(0, f"Client name \u201c{settings['client_name']}\u201d was guessed from the RFP. Confirm it.")
+        notes.extend(_open_clarification_notes(open_clarifications))
         draft = proposal.DraftInputs(
             title=(settings["title"] if settings["title"] not in ("", LEGACY_DEFAULT_TITLE) else "")
             or str(blueprint.get("title") or LEGACY_DEFAULT_TITLE),
@@ -1211,13 +1215,22 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
             name = f"{kind.removesuffix('_pdf')}_{stamp}.{'pdf' if kind.endswith('_pdf') else 'docx'}"
             (folder / name).write_bytes(content)
             files[kind] = name
+        generated_at = datetime.now(timezone.utc).isoformat()
+        # One version per workshop round: v1 before the workshops, v2 after round 1... Drafting again within the
+        # same round replaces that round's version; earlier versions keep their files for the comparison.
+        completed = _completed_round(document_id)
+        versions = [entry for entry in state.get("versions") or [] if entry.get("version") != completed + 1]
+        versions.append({"version": completed + 1, "round": completed, "generated_at": generated_at,
+                         "files": files, "snapshot": proposal.version_snapshot(draft)})
+        versions.sort(key=lambda entry: entry["version"])
+        kept = {name for entry in versions for name in (entry.get("files") or {}).values()}
         for old_file in [*folder.glob("*.docx"), *folder.glob("*.pdf")]:
-            if old_file.name not in files.values():
+            if old_file.name not in kept:
                 old_file.unlink()
         storage.set_proposal_state(document_id, {
             "outline_key": key, "outline": outline, "base_outline": base_outline, "written": written,
             "licence": licence, "files": files, "modules": [module["app"] for module in modules],
-            "notes": notes, "generated_at": datetime.now(timezone.utc).isoformat(),
+            "notes": notes, "generated_at": generated_at, "version": completed + 1, "versions": versions,
         })
         storage.update_job(
             job_id, status="succeeded", progress=len(pending) + 2, message="Proposal draft ready",
@@ -1228,6 +1241,87 @@ def run_proposal_job(job_id: str, document_id: str, rewrite: bool = False) -> No
     except Exception as error:  # Background work must always end in a recorded state.
         logger.exception("Proposal job %s failed", job_id)
         storage.update_job(job_id, status="failed", message=_job_error_message(error, "drafting the proposal"))
+
+
+def _open_clarifications(document_id: str, record: dict) -> dict | None:
+    """The questions still open for the client, for the proposal's annexure: None before the workshops (the
+    phase-1 questions are used); then the next round's draft (its included questions), or the questions sent for
+    a round whose workshop is not processed yet. {"state": "draft"|"sent"|"closed"|"not_checked", "rows", "stale"}."""
+    frozen = record.get("workshop_questions")
+    if not frozen:
+        return None
+    view = _workshop_view(document_id)
+    points, discoveries, _frozen = _round_targets(document_id, view)
+    draft = frozen.get("draft")
+    if draft:
+        rows = [{"topic": row.get("topic") or "General", "question": row["question"]}
+                for row in draft.get("questions") or [] if row.get("include") and row.get("question")]
+        unticked = sum(1 for row in draft.get("questions") or []
+                       if row.get("impact") == "high" and not row.get("include") and row.get("question"))
+        return {"state": "draft" if rows else "closed", "rows": rows, "unticked_high": unticked,
+                "stale": sum(workshop_rounds.unchecked(points, discoveries, draft))}
+    awaiting = [{"topic": row["topic"], "question": row["question"]} for row in view["questions"] if row["awaiting"]]
+    if awaiting:
+        return {"state": "sent", "rows": awaiting, "stale": 0}
+    return {"state": "not_checked" if points or discoveries else "closed", "rows": [], "stale": 0}
+
+
+def _open_clarification_notes(state: dict | None) -> list[str]:
+    if not state:
+        return []
+    if state["state"] == "not_checked":
+        return ["The next round's questions are not drafted yet, so the open clarifications annexure has a "
+                "placeholder: draft them in Phase 2, step 5, then draft the proposal again."]
+    notes = []
+    if state["stale"]:
+        notes.append(f"{state['stale']} point(s) changed since the next round's questions were drafted: draft the "
+                     "questions again in Phase 2, step 5, then the proposal.")
+    if state["state"] == "closed" and state.get("unticked_high"):
+        notes.append(f"{state['unticked_high']} high-impact question(s) in the next round's draft are unticked, so "
+                     "this version has no open clarifications and relies on its assumptions for them. Tick the ones "
+                     "the client must still answer (Phase 2, step 5) and draft the proposal again.")
+    elif state["state"] == "closed":
+        notes.append("All clarifications are closed, so the open clarifications annexure is left out: this version "
+                     "can be treated as final once the client accepts the assumptions it states.")
+    return notes
+
+
+def _completed_round(document_id: str) -> int:
+    """The latest workshop round with a processed transcript (0 before the workshops)."""
+    results = storage.list_workshop_results(document_id)
+    return workshop_rounds.completed_round([
+        {"workshop_round": transcript.get("workshop_round") or 1,
+         "processed": bool((results.get(str(transcript["id"])) or {}).get("answers")
+                           or (results.get(str(transcript["id"])) or {}).get("analysis"))}
+        for transcript in storage.approved_transcripts(document_id)])
+
+
+def _version_label(number: int) -> str:
+    return f"v{number}"
+
+
+def _version_changes(state: dict, number: int | None, replacements: dict[str, str]) -> dict | None:
+    """What changed in a version since the previous saved version, names restored; None without one to compare."""
+    versions = state.get("versions") or []
+    current = next((entry for entry in versions if entry["version"] == number), versions[-1] if versions else None)
+    if not current:
+        return None
+    earlier = [entry for entry in versions if entry["version"] < current["version"]]
+    if not earlier:
+        return {"version": current["version"], "previous": None, "comparison": None}
+    previous = earlier[-1]
+    comparison = workshop_rounds.compare_snapshots(previous.get("snapshot") or {}, current.get("snapshot") or {})
+
+    def restore(value):
+        if isinstance(value, str):
+            return _restore(value, replacements)
+        if isinstance(value, list):
+            return [restore(entry) for entry in value]
+        if isinstance(value, dict):
+            return {key: restore(entry) for key, entry in value.items()}
+        return value
+
+    return {"version": current["version"], "previous": previous["version"], "comparison": restore(comparison)}
 
 
 @app.post("/api/rfps/{document_id}/proposal", status_code=202)
@@ -1266,6 +1360,11 @@ def read_proposal(document_id: str) -> dict[str, object]:
         "notes": [requirements_extraction.restore_redactions(note, replacements) for note in state.get("notes") or []],
         "files": state.get("files") or {},
         "generated_at": state.get("generated_at"),
+        "version": state.get("version"),
+        "versions": [{key: entry.get(key) for key in ("version", "round", "generated_at", "files")}
+                     for entry in state.get("versions") or []],
+        "next_version": _completed_round(document_id) + 1,
+        "changes": _version_changes(state, state.get("version"), replacements),
         "template": _template()[1],
         "modules": state.get("modules") or [],
         "derived_modules": _derived_modules(document_id, record),
@@ -1294,22 +1393,49 @@ def _app_options() -> list[str]:
 
 @app.get("/api/rfps/{document_id}/proposal/file")
 def download_proposal(document_id: str,
-                      kind: Literal["proposal", "commercial", "proposal_pdf"] = "proposal") -> FileResponse:
+                      kind: Literal["proposal", "commercial", "proposal_pdf"] = "proposal",
+                      version: int | None = Query(default=None, ge=1)) -> FileResponse:
     record = storage.get_document(document_id)
     if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
-    name = ((record.get("proposal_state") or {}).get("files") or {}).get(kind)
+    state = record.get("proposal_state") or {}
+    files = state.get("files") or {}
+    if version is not None:
+        files = next((entry.get("files") or {} for entry in state.get("versions") or []
+                      if entry.get("version") == version), {})
+    name = files.get(kind)
     folder = (PROPOSAL_DIR / document_id).resolve()
     path = (folder / name).resolve() if name else None
     if not path or path.parent != folder or not path.is_file():
         raise HTTPException(status_code=404, detail="No draft of this document yet.")
     stem = Path(record["original_name"]).stem
+    number = version or state.get("version")
+    label = f" {_version_label(number)}" if number else ""
     if kind == "proposal_pdf":
-        return FileResponse(path, filename=f"Proposal - {stem}.pdf", media_type="application/pdf")
+        return FileResponse(path, filename=f"Proposal{label} - {stem}.pdf", media_type="application/pdf")
     return FileResponse(
-        path, filename=f"{kind.capitalize()} - {stem}.docx",
+        path, filename=f"{kind.capitalize()}{label} - {stem}.docx",
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
+
+
+@app.get("/api/rfps/{document_id}/proposal/changes.docx")
+def download_proposal_changes(document_id: str, version: int | None = Query(default=None, ge=1)) -> Response:
+    """The "What changed" note of a proposal version against the version before it."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    state = record.get("proposal_state") or {}
+    changes = _version_changes(state, version or state.get("version"), _all_placeholders(document_id))
+    if not changes or not changes["comparison"]:
+        raise HTTPException(status_code=404, detail="There is no earlier proposal version to compare with.")
+    old_label, new_label = _version_label(changes["previous"]), _version_label(changes["version"])
+    requirements = storage.list_requirements(document_id)
+    client = (_proposal_settings(record, requirements, _all_placeholders(document_id)).get("client_name")
+              or _export_stem(record))
+    content = workshop_rounds.changes_docx(changes["comparison"], old_label=old_label, new_label=new_label,
+                                           title=client, template=_template()[0])
+    return _attachment(content, f"What changed {old_label} to {new_label} - {_export_stem(record)}.docx", DOCX_TYPE)
 
 
 @app.put("/api/rfps/{document_id}/proposal-settings")
@@ -1673,10 +1799,15 @@ async def upload_transcript(
     file: UploadFile = File(...),
     title: str = Form(default="", max_length=300),
     meeting_date: str = Form(default=""),
+    workshop_round: int = Form(default=0, ge=0, le=99),
 ) -> dict[str, object]:
-    """Parse a workshop transcript (TXT, VTT, SRT, DOCX or PDF) into speaker segments. Audio is not accepted."""
-    if not storage.get_document(document_id):
+    """Parse a workshop transcript (TXT, VTT, SRT, DOCX or PDF) into speaker segments. Audio is not accepted.
+    The transcript belongs to the latest round unless an earlier one is given."""
+    record = storage.get_document(document_id)
+    if not record:
         raise HTTPException(status_code=404, detail="RFP not found.")
+    latest_round = workshop_rounds.current_round(record.get("workshop_questions"))
+    workshop_round = min(workshop_round or latest_round, latest_round)
     extension = Path(file.filename or "").suffix.lower().lstrip(".")
     if extension not in transcript_intake.TRANSCRIPT_EXTENSIONS:
         raise HTTPException(status_code=415, detail="Choose a TXT, VTT, SRT, DOCX or PDF transcript.")
@@ -1709,7 +1840,7 @@ async def upload_transcript(
             "id": transcript_id, "rfp_id": document_id, "original_name": original_name, "extension": extension,
             "size_bytes": len(file_bytes), "sha256": hashlib.sha256(file_bytes).hexdigest(),
             "uploaded_at": datetime.now(timezone.utc), "storage_key": storage_key, "title": title.strip(),
-            "meeting_date": date_value, "segments": segments, "speakers": speakers,
+            "meeting_date": date_value, "segments": segments, "speakers": speakers, "workshop_round": workshop_round,
         })
     except Exception:
         path.unlink(missing_ok=True)
@@ -1723,6 +1854,7 @@ async def upload_transcript(
         "segment_count": len(segments),
         "speakers": speakers,
         "has_timestamps": any(segment.get("time") for segment in segments),
+        "workshop_round": workshop_round,
     }
 
 
@@ -1740,7 +1872,24 @@ def read_transcript(document_id: str, transcript_id: str) -> dict[str, object]:
     return {key: transcript[key] for key in (
         "id", "original_name", "extension", "uploaded_at", "title", "meeting_date", "segments", "speakers",
         "status", "approved_segments", "keep_terms", "approved_at",
-    )}
+    )} | {"workshop_round": int(transcript.get("workshop_round") or 1)}
+
+
+class TranscriptRound(BaseModel):
+    workshop_round: int = Field(ge=1, le=99)
+
+
+@app.put("/api/rfps/{document_id}/transcripts/{transcript_id}/round")
+def set_transcript_round(document_id: str, transcript_id: str, request: TranscriptRound) -> dict[str, object]:
+    """Move a transcript to another round (one already sent). Its answers are then matched against that round's
+    questions, so a processed transcript shows as out of date until its answers are matched again."""
+    _transcript_or_404(document_id, transcript_id)
+    latest = workshop_rounds.current_round(storage.get_document(document_id).get("workshop_questions"))
+    if request.workshop_round > latest:
+        raise HTTPException(status_code=422, detail=f"Round {request.workshop_round} has not started; the latest is "
+                                                    f"round {latest}.")
+    storage.set_transcript_round(document_id, transcript_id, request.workshop_round)
+    return {"workshop_round": request.workshop_round}
 
 
 @app.get("/api/rfps/{document_id}/transcripts/{transcript_id}/redacted-preview")
@@ -1819,7 +1968,9 @@ def run_workshop_answers_job(job_id: str, document_id: str, transcript_id: str) 
     try:
         storage.update_job(job_id, status="running", message="Reading the transcript")
         transcript = storage.get_transcript(document_id, transcript_id)
-        questions = (_frozen_questions(document_id) or {}).get("questions") or []
+        # A workshop answers the questions sent for its round and every earlier one, not later rounds'.
+        questions = workshop_rounds.round_questions((_frozen_questions(document_id) or {}).get("questions") or [],
+                                                    int(transcript.get("workshop_round") or 1))
         segments = transcript.get("approved_segments") or []
         total = len(workshop_answers.plan_batches(questions, segments))
         storage.update_job(job_id, total=total, message=f"Matching answers ({total} request(s))")
@@ -1832,6 +1983,7 @@ def run_workshop_answers_job(job_id: str, document_id: str, transcript_id: str) 
                                                 progress=progress)
         storage.save_workshop_answers(document_id, transcript_id, {
             **result, "key": workshop_answers.results_key(questions, segments), "model": model,
+            "workshop_round": int(transcript.get("workshop_round") or 1),
             "processed_at": datetime.now(timezone.utc).isoformat(),
         })
         notes = []
@@ -1914,9 +2066,11 @@ def _workshop_view(document_id: str) -> dict:
         stored = (results.get(tid) or {}).get("answers") or {}
         segments = transcript.get("approved_segments") or []
         processed = bool(stored)
-        stale = processed and stored.get("key") != workshop_answers.results_key(questions, segments)
+        workshop_round = int(transcript.get("workshop_round") or 1)
+        stale = processed and stored.get("key") != workshop_answers.results_key(
+            workshop_rounds.round_questions(questions, workshop_round), segments)
         transcripts.append({
-            "id": tid, "title": _transcript_title(transcript), "order": order,
+            "id": tid, "title": _transcript_title(transcript), "order": order, "workshop_round": workshop_round,
             "meeting_date": str(transcript["meeting_date"]) if transcript.get("meeting_date") else None,
             "processed": processed, "stale": stale, "processed_at": stored.get("processed_at"),
             "counts": stored.get("counts") or {},
@@ -1936,15 +2090,24 @@ def _workshop_view(document_id: str) -> dict:
                 "mentions": len(row.get("mentions") or []) or 1,
             })
     rows = []
+    rounds_asked = workshop_rounds.asked_in(questions)
+    follow_ups = workshop_rounds.followed_up(questions)
+    answered_round = max([0, *(t["workshop_round"] for t in transcripts if t["processed"])])
     for question in questions:
         sources = by_question.get(question["id"], [])
         best = max(range(len(sources)), default=None,
                    key=lambda i: (workshop_answers.STATUS_RANK[sources[i]["status"]], sources[i]["order"]))
         chosen = sources[best] if best is not None else {}
+        question_round = workshop_rounds.question_round(question)
         rows.append({
             "question_id": question["id"], "topic": question.get("topic") or "General",
             "question": question["question"], "local_question": _restore(question["question"], replacements),
             "about": list(question.get("about") or []),
+            "round": question_round, "kind": question.get("kind") or "rfp", "parent": question.get("parent"),
+            "asked_in": rounds_asked.get(question["id"], [question_round]),
+            "followed_up_by": follow_ups.get(question["id"]),
+            # Sent for a round whose workshop is not processed yet: nothing can be found or assumed for it now.
+            "awaiting": not sources and question_round > answered_round,
             "status": chosen.get("status", workshop_answers.NOT_DISCUSSED),
             "answer": chosen.get("answer", ""), "open": chosen.get("open", ""),
             "local_answer": chosen.get("local_answer", ""), "local_open": chosen.get("local_open", ""),
@@ -1967,9 +2130,11 @@ def get_workshop_answers(document_id: str) -> dict[str, object]:
             part["local_assumption"] = _restore(part.get("assumption"), replacements)
     reviewed = {status: sum(row["review"]["status"] == status for row in rows)
                 for status in workshop_review.REVIEW_STATUSES}
+    frozen = view["record"].get("workshop_questions")
     return {"frozen": view["frozen"], "frozen_at": view["frozen_at"], "source": view["source"], "questions": rows,
-            "counts": workshop_answers.status_counts(view["questions"]), "reviewed": reviewed,
-            "transcripts": view["transcripts"]}
+            "counts": workshop_answers.status_counts([row for row in view["questions"] if not row["awaiting"]]),
+            "awaiting": sum(row["awaiting"] for row in view["questions"]), "reviewed": reviewed,
+            "transcripts": view["transcripts"], "current_round": workshop_rounds.current_round(frozen)}
 
 
 class AnswerReviewUpdate(BaseModel):
@@ -1977,6 +2142,8 @@ class AnswerReviewUpdate(BaseModel):
     status: Literal["pending", "approved", "rejected"]
     answer: str = Field(default="", max_length=4_000)
     assumption: str = Field(default="", max_length=4_000)
+    # Ask the client again in the next workshop round (a follow-up question for the open part).
+    needs_clarity: bool = False
 
 
 class AnswerReviewRequest(BaseModel):
@@ -2312,6 +2479,224 @@ def check_workshop_contradictions(document_id: str) -> dict[str, object]:
     if notes:
         raise HTTPException(status_code=502, detail=notes[0])
     return {"checked": True}
+
+
+# --- Phase 2: workshop rounds (questions for the next workshop) -------------------------------------------------
+
+NEXT_QUESTIONS_JOB = "next_questions"
+
+
+def _round_transcripts(view: dict) -> list[dict]:
+    """Approved transcripts with their round; processed when their answers were matched or they were analysed."""
+    return [{"id": entry["id"], "title": entry["title"], "workshop_round": entry["workshop_round"],
+             "processed": entry["processed"] or bool((view["results"].get(entry["id"]) or {}).get("analysis"))}
+            for entry in view["transcripts"]]
+
+
+def _round_targets(document_id: str, view: dict | None = None) -> tuple[list[dict], list[dict], dict]:
+    """(open and answered points not yet looked at for what the workshops said, requirements a workshop added or
+    changed not yet looked at in their wording, frozen questions)."""
+    view = view or _workshop_view(document_id)
+    frozen = view["record"].get("workshop_questions") or {}
+    questions = frozen.get("questions") or []
+    points = workshop_rounds.point_targets(questions, view["questions"], _workshop_review(view["record"])["answers"],
+                                           frozen.get("points_checked") or {})
+    known = workshop_review.clarifications_by_requirement(_approved_workshop_answers(view["record"]))
+    discoveries = workshop_rounds.discovery_targets(
+        storage.list_requirements(document_id), frozen.get("discovery_checked") or {}, questions, known,
+        workshop_rounds.item_context(storage.list_comparison_items(document_id)))
+    return points, discoveries, frozen
+
+
+def run_next_questions_job(job_id: str, document_id: str) -> None:
+    """Background job: look at every open point, answered point and new or changed requirement, and draft the next
+    round's questions where something still matters."""
+    try:
+        storage.update_job(job_id, status="running", message="Collecting what the workshops reached")
+        points, discoveries, frozen = _round_targets(document_id)
+        total = len(points) + len(discoveries)
+        storage.update_job(job_id, total=total, message=f"Looking at {len(points)} question(s) and "
+                                                        f"{len(discoveries)} new or changed requirement(s)")
+
+        def progress(done: int, count: int) -> None:
+            storage.update_job(job_id, progress=done, message=f"Looked at {done} of {count}")
+
+        model = llm.model_name()
+        result = workshop_rounds.draft_questions(
+            points, discoveries, [question["question"] for question in frozen.get("questions") or []],
+            api_key=llm.api_key(), model=model, progress=progress)
+        latest = storage.get_document(document_id).get("workshop_questions") or frozen
+        latest["draft"] = {"round": workshop_rounds.current_round(latest) + 1, "questions": result["questions"],
+                           "checked_points": result["checked_points"], "checked": result["checked"],
+                           "counts": result["counts"], "model": model,
+                           "generated_at": datetime.now(timezone.utc).isoformat()}
+        storage.set_workshop_questions(document_id, latest)
+        counts = result["counts"]
+        notes = []
+        if counts["failed"]:
+            notes.append(f"{counts['failed']} point(s) got no answer from the model; draft again to retry them.")
+        if not result["questions"]:
+            notes.append("No question needed: everything is clarified or covered by agreed assumptions.")
+        if counts["repeats"]:
+            notes.append(f"{counts['repeats']} question(s) were left out because they repeat one already asked.")
+        storage.update_job(job_id, status="succeeded", progress=total, message="Questions drafted",
+                           result={**counts, "notes": notes})
+    except Exception as error:  # Background work must always end in a recorded state.
+        logger.exception("Next questions job %s failed", job_id)
+        storage.update_job(job_id, status="failed", message=_job_error_message(error, "drafting the questions"))
+
+
+@app.get("/api/rfps/{document_id}/workshop-rounds")
+def get_workshop_rounds(document_id: str) -> dict[str, object]:
+    """The rounds so far, what is still to ask, and the draft of the next round's questions (names restored)."""
+    view = _workshop_view(document_id)
+    replacements = view["replacements"]
+    frozen = view["record"].get("workshop_questions")
+    points, discoveries, _frozen = _round_targets(document_id, view)
+    transcripts = _round_transcripts(view)
+    by_id = {row["question_id"]: row for row in view["questions"]}
+    draft = (frozen or {}).get("draft")
+    if draft:
+        draft = {**draft, "questions": [
+            {**row, "local_question": _restore(row["question"], replacements),
+             "earlier_question": (by_id.get(row.get("parent") or "") or {}).get("local_question", "")}
+            for row in draft["questions"]]}
+    return {
+        "frozen": bool(frozen), "current_round": workshop_rounds.current_round(frozen),
+        "completed_round": workshop_rounds.completed_round(transcripts),
+        "rounds": workshop_rounds.round_rows(frozen, transcripts),
+        "point_targets": [{**target, "local_question": _restore(target["question"], replacements),
+                           "local_answer": _restore(target["answer"], replacements),
+                           "local_open": _restore(target["open"], replacements)} for target in points],
+        "not_in_draft": dict(zip(("points", "requirements"), workshop_rounds.unchecked(points, discoveries, draft))),
+        "discovery_targets": [{"requirement_id": target["requirement_id"], "change": target["change"],
+                               "module": target["module"], "local_text": _restore(target["text"], replacements)}
+                              for target in discoveries],
+        "draft": draft,
+    }
+
+
+@app.post("/api/rfps/{document_id}/workshop-rounds/draft", status_code=202)
+def draft_next_questions(document_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+    """Start (or return the running) drafting of the next round's questions."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    if not record.get("workshop_questions"):
+        raise HTTPException(status_code=409, detail="Match the answers of a workshop transcript first.")
+    if not llm.api_key():
+        raise HTTPException(status_code=503, detail=_not_configured() + " Then recreate the API container.")
+    points, discoveries, _frozen = _round_targets(document_id)
+    if not points and not discoveries:
+        raise HTTPException(status_code=422, detail="Nothing left to look at: every question and every new or "
+                                                    "changed requirement was already checked for this round.")
+    job, created = storage.start_job(document_id, NEXT_QUESTIONS_JOB, 0)
+    if created:
+        background_tasks.add_task(run_next_questions_job, str(job["id"]), document_id)
+    return {**_job_public(job), "created": created}
+
+
+class DraftQuestionUpdate(BaseModel):
+    id: str | None = Field(default=None, max_length=20)
+    question: str = Field(default="", max_length=2_000)
+    topic: str = Field(default="", max_length=200)
+    include: bool = True
+    about: list[str] | None = Field(default=None, max_length=50)
+
+
+class DraftQuestionsRequest(BaseModel):
+    questions: list[DraftQuestionUpdate] = Field(max_length=500)
+
+
+def _ensure_no_questions_job(document_id: str) -> None:
+    job = storage.latest_job(document_id, NEXT_QUESTIONS_JOB)
+    if job and job["status"] in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="Wait for the questions to be drafted.")
+
+
+@app.put("/api/rfps/{document_id}/workshop-rounds/draft")
+def save_next_questions(document_id: str, request: DraftQuestionsRequest) -> dict[str, object]:
+    """Save the consultant's edits to the draft (wording, topic, include); rows without an id are added."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_questions_job(document_id)
+    frozen = record.get("workshop_questions") or {}
+    if not frozen.get("draft"):
+        raise HTTPException(status_code=409, detail="Draft the questions first.")
+    replacements = _all_placeholders(document_id)
+    updates = [{**update.model_dump(), "question": _mask_known(update.question, replacements),
+                "topic": _mask_known(update.topic, replacements)} for update in request.questions]
+    frozen["draft"] = workshop_rounds.save_draft(frozen["draft"], updates)
+    storage.set_workshop_questions(document_id, frozen)
+    return {"saved": len(frozen["draft"]["questions"]),
+            "included": sum(row["include"] for row in frozen["draft"]["questions"])}
+
+
+class SendRoundRequest(BaseModel):
+    # False starts the next round without questions (a workshop is planned anyway).
+    with_questions: bool = True
+
+
+@app.post("/api/rfps/{document_id}/workshop-rounds/send")
+def send_next_round(document_id: str, request: SendRoundRequest) -> dict[str, object]:
+    """Start the next round: the draft's included questions join the question list with new ids, and transcripts
+    uploaded from now on belong to this round."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_questions_job(document_id)
+    frozen = record.get("workshop_questions")
+    if not frozen:
+        raise HTTPException(status_code=409, detail="Match the answers of a workshop transcript first.")
+    draft = frozen.get("draft") if request.with_questions else None
+    if request.with_questions and not any(row.get("include") for row in (draft or {}).get("questions") or []):
+        raise HTTPException(status_code=422, detail="No question is included in the draft.")
+    updated, number, added = workshop_rounds.send_round(frozen, draft,
+                                                        sent_at=datetime.now(timezone.utc).isoformat())
+    storage.set_workshop_questions(document_id, updated)
+    return {"round": number, "added": added}
+
+
+@app.post("/api/rfps/{document_id}/workshop-rounds/settle")
+def settle_next_questions(document_id: str) -> dict[str, object]:
+    """Close the draft without a new round: what it looked at stays settled (its assumptions stand) until a later
+    workshop changes it. Used when the draft has no question worth asking."""
+    record = storage.get_document(document_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="RFP not found.")
+    _ensure_no_questions_job(document_id)
+    frozen = record.get("workshop_questions") or {}
+    draft = frozen.get("draft")
+    if not draft:
+        raise HTTPException(status_code=409, detail="There is no draft to close.")
+    storage.set_workshop_questions(document_id, workshop_rounds.settle_draft(frozen, draft))
+    return {"points": len(draft.get("checked_points") or {}), "requirements": len(draft.get("checked") or {})}
+
+
+@app.get("/api/rfps/{document_id}/workshop-rounds/{round_number}/questions.docx")
+def export_round_questions(document_id: str, round_number: int) -> Response:
+    """The questions of one round to send to the client, with what the client said earlier for follow-ups."""
+    view = _workshop_view(document_id)
+    record, replacements = view["record"], view["replacements"]
+    frozen = record.get("workshop_questions") or {}
+    if not frozen or round_number < 1 or round_number > workshop_rounds.current_round(frozen):
+        raise HTTPException(status_code=404, detail="No such round.")
+    by_id = {row["question_id"]: row for row in view["questions"]}
+    stored = _workshop_review(record)["answers"]
+    rows = []
+    for question in frozen.get("questions") or []:
+        if workshop_rounds.question_round(question) != round_number:
+            continue
+        parent = question.get("parent") or ""
+        earlier = (stored.get(parent) or {}).get("answer") or (by_id.get(parent) or {}).get("answer") or ""
+        rows.append({"id": question["id"], "topic": _restore(question.get("topic") or "General", replacements),
+                     "question": _restore(question["question"], replacements),
+                     "context": _restore(earlier, replacements)})
+    requirements = storage.list_requirements(document_id)
+    client = _proposal_settings(record, requirements, replacements).get("client_name") or _export_stem(record)
+    content = workshop_rounds.questions_docx(round_number, rows, title=client, template=_template()[0])
+    return _attachment(content, f"Questions round {round_number} - {_export_stem(record)}.docx", DOCX_TYPE)
 
 
 # --- Phase 2: user stories and exports (step 6) ----------------------------------------------------------------

@@ -57,7 +57,7 @@ CATALOG: dict[str, dict[str, str]] = {
     "risks": {"source": "ai", "title": "Risks and mitigation", "description": "project risks and how they are handled"},
     "assumptions_exclusions": {"source": "ai", "title": "Assumptions and exclusions",
                                "description": "assumptions the proposal depends on and what is out of scope"},
-    "clarifications": {"source": "table", "title": "Clarifications requested",
+    "clarifications": {"source": "table", "title": "Open clarifications",
                        "description": "open questions for the client"},
     "effort_estimate": {"source": "table", "title": "Effort estimate",
                         "description": "effort by module, activity and phase in person-days"},
@@ -117,15 +117,21 @@ LIBRARY_EXTRAS = {"risks": "risks", "assumptions_exclusions": "terms", "commerci
 # Blocks always included; added as appendices when the RFP's own structure leaves them out.
 CORE_BLOCKS = ("requirement_response", "assumptions_exclusions", "clarifications")
 # Blocks the company structure delivers outside the proposal document when its blueprint has no place for them:
-# the compliance matrix is an Excel download (and an annex of the workshop report), the client questions have
-# their own export. An RFP that asks for one gets a review note instead of a long annexure.
+# the compliance matrix is an Excel download (and an annex of the workshop report). An RFP that asks for one gets
+# a review note instead of a long annexure.
 SEPARATE_BLOCKS = {
     "requirement_response": "The RFP asks for a requirement-by-requirement response ({refs}). It is not in the "
                             "proposal document: download the compliance matrix (Excel) next to the proposal and send "
                             "it with the proposal.",
-    "clarifications": "The RFP asks for a list of clarifications ({refs}). It is not in the proposal document: send "
-                      "the client questions export with the proposal.",
 }
+# Blocks that become an annexure (not a chapter) when the company structure has no place for them: the questions
+# still open for the client, short after the workshops and gone once everything is clarified.
+ANNEX_BLOCKS = ("clarifications",)
+CLARIFICATIONS_INTRO = ("The following points need your input. We will go through them with you in the next "
+                        "workshop; until then the proposal relies on the assumptions stated in it.")
+CLARIFICATIONS_CLOSED = ("All clarifications are closed: every question is answered or covered by the assumptions "
+                         "stated in this proposal.")
+CLARIFICATIONS_NOT_CHECKED = "[To be provided: the open questions (draft them in Phase 2, step 5)]"
 # Changing the outline rules invalidates outlines cached from older rules.
 OUTLINE_VERSION = "2"
 DEFAULT_OUTLINE = [
@@ -373,6 +379,7 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
     briefs: dict[int, list[str]] = {}
     extra: list[dict] = []
     separate: dict[str, list[str]] = {}
+    annexed: dict[str, list[str]] = {}
     notes = [note for note in rfp.get("notes") or [] if note != PRICING_NOTE]
     for chapter in rfp.get("sections") or []:
         blocks = [*chapter["blocks"], *(ref["block"] for ref in chapter.get("refs") or [])]
@@ -382,6 +389,9 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
             if target is None and block in SEPARATE_BLOCKS:
                 if chapter["request_ids"]:  # asked for by the RFP, not an appendix our RFP structure added
                     separate.setdefault(block, []).extend(chapter["request_ids"])
+                continue
+            if target is None and block in ANNEX_BLOCKS:
+                annexed.setdefault(block, []).extend(chapter["request_ids"])
                 continue
             if block == "rfp_specific" or (target is None and block not in CATALOG):
                 if block == "rfp_specific" and not has_words(f"{chapter['title']} {chapter['brief']}"):
@@ -419,8 +429,8 @@ def company_outline(blueprint: dict, rfp: dict) -> dict:
     for block in CORE_BLOCKS:
         if block not in used and block not in SEPARATE_BLOCKS:
             annexes.append({"number": "", "title": f"Annexure {chr(ord('A') + len(annexes))}: "
-                            f"{CATALOG[block]['title']}", "blocks": [block], "refs": [], "request_ids": [],
-                            "brief": "", "image": ""})
+                            f"{CATALOG[block]['title']}", "blocks": [block], "refs": [],
+                            "request_ids": list(dict.fromkeys(annexed.get(block, []))), "brief": "", "image": ""})
     rules = dict(rfp.get("rules") or _Rules().model_dump())
     if PRICING_NOTE in (rfp.get("notes") or []) and "commercials" in used:
         rules["separate_pricing"] = False   # Only the RFP's chapter list lacked pricing; ours has it.
@@ -615,6 +625,48 @@ def team_configuration(summary: dict, plan: Sequence[dict]) -> list[dict]:
                      "people": max(1, math.ceil(person_weeks / span - 0.05)),
                      "start_week": start, "end_week": end, "weeks": span})
     return rows
+
+
+def version_snapshot(inputs: "DraftInputs") -> dict:
+    """What a proposal version commits to, saved with it so the next version can say what changed: modules,
+    requirements with how each is delivered, effort, prices, timeline and the outcome of each client question.
+    Texts stay as stored (redacted); the caller restores names for display."""
+    settings, summary = inputs.settings, inputs.summary
+    currency = (settings.get("currency") or inputs.outline.get("rules", {}).get("currency") or "").strip()
+    requirements: dict[str, dict] = {}
+    for item in inputs.items:
+        fit = item_fit(item)
+        if not fit:
+            continue
+        entry = requirements.setdefault(str(item.get("requirement_id") or item["id"]), {"text": [], "fit": []})
+        if item.get("comparison_text") and item["comparison_text"] not in entry["text"]:
+            entry["text"].append(item["comparison_text"])
+        label = CLIENT_FIT_LABELS.get(fit, fit)
+        if label not in entry["fit"]:
+            entry["fit"].append(label)
+    users = settings.get("licence_users") or inputs.licence_users
+    licence_price = settings.get("licence_price")
+    rate = settings.get("day_rate")
+    low, high = timeline_range(inputs.plan, summary)
+    return {
+        "modules": [module["label"] for module in inputs.modules or []],
+        "requirements": {key: {"text": " / ".join(entry["text"]), "fit": ", ".join(entry["fit"])}
+                         for key, entry in requirements.items()},
+        "currency": currency,
+        "hours": round(float(summary["total_hours"]), 1) if summary and summary.get("total_hours") is not None else None,
+        "days": round(float(summary["total_days"]), 1) if summary and summary.get("total_days") is not None else None,
+        "implementation": round(summary["total_days"] * rate) if summary and summary.get("total_days") and rate
+        else None,
+        "licence": users * licence_price if users and licence_price else None,
+        "hosting": settings.get("hosting_price"),
+        "weeks": [low, high] if plan_weeks(inputs.plan) else None,
+        "open_questions": len(((summary or {}).get("open_clarifications") or {}).get("rows") or [])
+        if (summary or {}).get("open_clarifications") is not None
+        else len((summary or {}).get("merged_questions") or (summary or {}).get("client_questions") or []),
+        "clarifications": {row.get("question_id") or row["question"]: {"question": row["question"],
+                                                                     "outcome": row.get("outcome", "")}
+                           for row in (summary or {}).get("workshop_clarifications") or []},
+    }
 
 
 def timeline_range(plan: Sequence[dict], summary: dict | None) -> tuple[int, int]:
@@ -899,7 +951,8 @@ AI_GUIDANCE = {
                          "and processes if the facts name them, and why they are moving to Odoo), \"### Key "
                          "highlights of the implementation\" (bullets: the modules proposed and what they bring, how "
                          "much is standard versus custom (each item in the custom development list, partial fits "
-                         "included, is custom work), integrations, the approach), \"### Key outcomes after "
+                         "included, is custom work; when you list those items, put each one as a sub-bullet \"  - \" under the "
+                         "bullet that introduces them), integrations, the approach), \"### Key outcomes after "
                          "implementation\" (bullets, each a concrete business outcome for this client) and "
                          "\"### Conclusion\" (one short paragraph).",
     "challenges_outcomes": "Three sub-headings. \"### Current challenges\": a numbered list, one line per problem "
@@ -912,14 +965,19 @@ AI_GUIDANCE = {
     "module_features": "List 6 to 12 standard features of this Odoo module that matter for this client, one per "
                        "line, as \"Feature name :: one-sentence description\". Base them on the documentation topics "
                        "and the client's requirements given in the brief; only features this Odoo module really "
-                       "has. No other text.",
+                       "has. Write each description about what the client's users can do (never \"we\", never about "
+                       "this proposal or its sections). No other text.",
     "business_understanding": "The client's background, objectives, current situation and pain points, in our words.",
     "solution_overview": "The Odoo apps proposed and what each covers for this client, how custom and third-party "
                          "items fit around them, and the architecture if the RFP asks for it.",
     "integration_systems": "List the external systems, devices or services Odoo must connect to in the brief's "
                            "requirements, one per line, as \"System name :: data exchanged\" (name in two to five "
                            "words, data in at most eight words, for example \"SAP SuccessFactors :: employee master "
-                           "data and org structure\"). At most 8; merge duplicates. If none is named, answer NONE.",
+                           "data and org structure\"). One system per line, never two in one name. Only separate systems, devices "
+                           "or services run by the client or a third party that exchange business data with Odoo: not "
+                           "the hosting platform or cloud infrastructure, and not security or operations functions "
+                           "(encryption, backups, monitoring, environments), which are part of the platform. At most "
+                           "8; merge duplicates. If none is named, answer NONE.",
     "risks": "Five to eight bullets, each a risk specific to this project and its mitigation.",
     "risks_extra": "Our standard risks (scope, integrations, data migration, compliance, timeline) are already in "
                    "the chapter. Add two to four risks specific to this project that those do not cover, as "
@@ -935,7 +993,10 @@ AI_GUIDANCE = {
                               "or drop noted assumptions that do, or that assume an integration not listed. "
                               "Requirements still to be confirmed with the client go in neither list (they are "
                               "clarified with the client). Never exclude what the custom development list builds "
-                              "(its \"what is built\" parts). At most 15 assumptions and 10 exclusions.",
+                              "(its \"what is built\" parts), and never exclude the services our implementation always "
+                              "includes: training, testing and user acceptance support, data migration, go-live and "
+                              "hypercare support, project management (only an amount beyond the agreed one may be "
+                              "excluded). At most 15 assumptions and 10 exclusions.",
     "implementation_approach": "A generic Odoo implementation approach (phases, testing, training, go-live).",
     "rfp_specific": "Answer only what this chapter's brief asks for, briefly. Do not repeat what the other chapters "
                     "cover; refer to them by title instead. If the brief asks for material we must supply (a form, "
@@ -1041,23 +1102,70 @@ def diagram_home(outline: dict) -> tuple[int, str] | None:
     return None
 
 
-def integration_details(outline: dict, written: dict[str, dict]) -> list[tuple[str, str]]:
-    """(external system, data exchanged) the writer listed for the diagrams (still redacted)."""
+# Names of what the hosting platform itself provides, not an external system Odoo connects to.
+_PLATFORM_FUNCTION = re.compile(
+    r"\b(?:hosting|hosted|cloud (?:platform|infrastructure|environment|services?|provider)|infrastructure|"
+    r"encryption|backups?|disaster recovery|data cent(?:er|re)s?|firewalls?|ssl|tls|vpn|environments?|"
+    r"monitoring|security services?|odoo\.sh|odoo online)\b", re.IGNORECASE)
+_SYSTEM_SPLIT = re.compile(r"\s*(?:,|;|\s/\s|/(?=[A-Z])|\s&\s|\s+and\s+)\s*")
+_SYSTEM_FILLER = {"the", "system", "systems", "platform", "software", "tool", "tools", "application", "app",
+                  "existing", "legacy", "solution"}
+
+
+def _system_key(name: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z0-9]+", name.casefold())) - _SYSTEM_FILLER
+
+
+def integration_systems(outline: dict, written: dict[str, dict], replacements: dict[str, str] | None = None
+                        ) -> tuple[list[tuple[str, str]], list[str]]:
+    """(external system, data exchanged) the writer listed for the diagrams, and the names left
+    out because they are functions of the hosting platform (hosting, encryption, backups). A line naming two
+    systems ("SAP Marketing Cloud, SuccessFactors") becomes two, and a name that only repeats a more specific one
+    ("SuccessFactors" beside "SAP SuccessFactors") is merged into it. Names stay redacted unless `replacements`
+    is given: then they are restored first, because a placeholder can stand for two systems."""
     home = diagram_home(outline)
     entry = written.get(f"{home[0]}:integration_systems") if home else None
     if not entry or declined(entry):
-        return []
-    found: dict[str, str] = {}
+        return [], []
+    found: list[tuple[str, str]] = []
+    dropped: list[str] = []
     for line in (entry.get("text") or "").splitlines():
         line = re.sub(r"^\s*(?:[-*\u2022]|\d{1,2}[.)])\s*", "", line).replace("**", "").strip().rstrip(".")
+        if replacements:
+            line = _restore(line, replacements)
         name, _, data = (part.strip() for part in line.partition("::"))
-        if name and len(name) <= 60 and name.upper() != "NONE":
-            found.setdefault(name, data[:80])
-    return list(found.items())[:8]
+        if not name or len(name) > 60 or name.upper() == "NONE":
+            continue
+        for part in _SYSTEM_SPLIT.split(name):
+            part = part.strip(" -")
+            if len(part) < 2 or not _system_key(part) or part.casefold() == "odoo":
+                continue
+            if _PLATFORM_FUNCTION.search(part):
+                dropped.append(part)
+            else:
+                found.append((part, data[:80]))
+    keys = [_system_key(name) for name, _data in found]
+    kept: list[tuple[str, str]] = []
+    for index, (name, data) in enumerate(found):
+        key = keys[index]
+        # Left out when a more specific name exists, or the same name came earlier.
+        wider = next((j for j, other in enumerate(keys) if key < other), None)
+        if wider is not None or key in keys[:index]:
+            continue
+        if not data:
+            data = next((found[j][1] for j, other in enumerate(keys) if other <= key and found[j][1]), "")
+        kept.append((name, data))
+    return kept[:8], list(dict.fromkeys(dropped))
 
 
-def integration_names(outline: dict, written: dict[str, dict]) -> list[str]:
-    return [name for name, _data in integration_details(outline, written)]
+def integration_details(outline: dict, written: dict[str, dict],
+                        replacements: dict[str, str] | None = None) -> list[tuple[str, str]]:
+    return integration_systems(outline, written, replacements)[0]
+
+
+def integration_names(outline: dict, written: dict[str, dict],
+                      replacements: dict[str, str] | None = None) -> list[str]:
+    return [name for name, _data in integration_details(outline, written, replacements)]
 
 
 def declined(entry: dict | None) -> bool:
@@ -1685,8 +1793,7 @@ def _picture(document, path: Path | bytes | None, caption: str = "", max_height:
 
 def integration_diagram(inputs: DraftInputs) -> bytes | None:
     """Odoo and each external system of this project, with the data exchanged; none without integrations."""
-    systems = [(_restore(name, inputs.replacements), _restore(data, inputs.replacements))
-               for name, data in integration_details(inputs.outline, inputs.written)]
+    systems = integration_details(inputs.outline, inputs.written, inputs.replacements)
     if not systems:
         return None
     from api import diagrams
@@ -1723,7 +1830,7 @@ def architecture_diagram(inputs: DraftInputs) -> bytes | None:
     unique = unique_items(inputs.items, inputs.statements)
     custom = sum(1 for item in unique if item_fit(item) in ("custom", "partial"))
     integrations = sum(1 for item in unique if item_fit(item) == "third_party")
-    systems = [_restore(name, inputs.replacements) for name in integration_names(inputs.outline, inputs.written)]
+    systems = integration_names(inputs.outline, inputs.written, inputs.replacements)
     edition = EDITIONS.get(inputs.settings.get("edition") or "") or "Odoo (edition to be confirmed)"
     hosting = HOSTING.get(inputs.settings.get("hosting") or "") or "Hosting to be confirmed"
     try:
@@ -1841,6 +1948,8 @@ def _render_block(document, block: str, request_id: str, inputs: DraftInputs, le
             chapter = _restore(titles[0], r) if len(titles) > 1 and titles[0] else ""
             text = PLACEHOLDER.format(f"what the RFP asks for under \u201c{chapter}\u201d" if chapter
                                       else "what the RFP asks for in this chapter")
+        if block == "assumptions_exclusions":
+            text, _dropped = drop_included_service_exclusions(text)
         _rich_text(document, text or PLACEHOLDER.format(CATALOG[block]["description"]), level)
         if block == "assumptions_exclusions":
             _terms(document, inputs, level)
@@ -1885,19 +1994,23 @@ def _render_block(document, block: str, request_id: str, inputs: DraftInputs, le
                    [[row["label"], row["start_week"], row["weeks"]] for row in inputs.plan])
         else:
             _paragraph(document, PLACEHOLDER.format("project plan (estimate the effort first)"))
-    elif block == "clarifications" and (inputs.summary or {}).get("workshop_clarifications"):
-        # After the requirement workshops every question shows what became of it; none is asked again.
-        outcomes = {"confirmed": "Confirmed: {answer}", "assumed": "Assumed: {assumption}", "open": "Open"}
-        rows = (inputs.summary or {})["workshop_clarifications"]
-        _table(document, ["#", "Topic", "Question", "Outcome"],
-               [[number, _restore(row["topic"], r), _restore(row["question"], r),
-                 _restore(outcomes[row["outcome"]].format(**row)
-                          + (f" {row['assumption']}" if row["outcome"] == "confirmed" and row.get("assumption")
-                             else ""), r)]
-                for number, row in enumerate(rows, start=1)])
+    elif block == "clarifications" and (inputs.summary or {}).get("open_clarifications") is not None:
+        # After the workshops only what is still open for the next round; answered points are not listed again.
+        state = (inputs.summary or {})["open_clarifications"]
+        if state["rows"]:
+            _paragraph(document, CLARIFICATIONS_INTRO)
+            _table(document, ["#", "Topic", "Question"],
+                   [[number, _restore(row["topic"], r), _restore(row["question"], r)]
+                    for number, row in enumerate(group_by_topic(state["rows"]), start=1)])
+        elif state["state"] == "not_checked":
+            _paragraph(document, CLARIFICATIONS_NOT_CHECKED)
+        else:
+            _paragraph(document, CLARIFICATIONS_CLOSED)
     elif block == "clarifications":
         merged = (inputs.summary or {}).get("merged_questions")
         questions = (inputs.summary or {}).get("client_questions") or []
+        if merged or questions:
+            _paragraph(document, CLARIFICATIONS_INTRO)
         if merged:
             merged = group_by_topic(merged)
             _table(document, ["#", "Topic", "Question"],
@@ -2297,6 +2410,16 @@ def _set_page_numbers(links: Sequence, pages: Sequence[int | None] | None) -> No
             link.remove(child)
 
 
+def closed_clarifications(outline: dict, summary: dict | None) -> set[int]:
+    """Sections left out because every clarification is closed: the open clarifications annexure has nothing to
+    list then, unless an RFP chapter asked for it (its request ids are placed there)."""
+    state = (summary or {}).get("open_clarifications")
+    if not state or state.get("rows") or state.get("state") != "closed":
+        return set()
+    return {index for index, section in enumerate(outline["sections"])
+            if section["blocks"] == ["clarifications"] and not section.get("request_ids")}
+
+
 def build_documents(inputs: DraftInputs, template: Path | None = None,
                     render_pdf: Any = None) -> dict[str, bytes]:
     """Return {"proposal": bytes} and, when pricing is separate, {"commercial": bytes}.
@@ -2314,7 +2437,8 @@ def build_documents(inputs: DraftInputs, template: Path | None = None,
     _cover(document, inputs, inputs.subtitle)
     document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
     contents = _table_of_contents(document)
-    skipped = omitted_sections(inputs.outline, inputs.written)
+    skipped = omitted_sections(inputs.outline, inputs.written) | closed_clarifications(inputs.outline,
+                                                                                         inputs.summary)
     home = diagram_home(inputs.outline)
     renumber = inputs.outline.get("source") in ("default", "company")
     counter = 0
@@ -2328,9 +2452,6 @@ def build_documents(inputs: DraftInputs, template: Path | None = None,
             counter += 1
             number = str(counter)
         title = _restore(section["title"], inputs.replacements)
-        if section["blocks"] == ["clarifications"] and (inputs.summary or {}).get("workshop_clarifications"):
-            # After the workshops nothing is requested any more: the annexure lists what became of each question.
-            title = re.sub(r"clarifications requested", "Clarifications and Workshop Outcomes", title, flags=re.I)
         # Each chapter starts on a new page, as in a hand-made proposal.
         chapter = _heading(document, f"{number}. {title}" if number else title, 1)
         chapter.paragraph_format.page_break_before = True
@@ -2464,6 +2585,30 @@ def _significant(text: str) -> set[str]:
     return {word for word in words if word not in _COMMON_WORDS and len(word) >= 5}
 
 
+_INCLUDED_SERVICE = re.compile(r"\b(?:training|testing|UAT|user acceptance|data migration|go-live|hypercare|"
+                               r"project management)\b", re.IGNORECASE)
+_LIMITED_AMOUNT = re.compile(r"\b(?:beyond|more than|older than|other than|additional|outside|except|apart from|"
+                             r"in excess of|over and above|on-?site)\b", re.IGNORECASE)
+
+
+def drop_included_service_exclusions(text: str) -> tuple[str, list[str]]:
+    """Remove exclusion bullets that exclude a service the implementation always includes (training, testing, data
+    migration, go-live, project management): the scope table in the pricing chapter lists them as covered, so the
+    bullet contradicts it. A bullet that only excludes more than the agreed amount ("training beyond key users")
+    stays. Returns the text and the removed bullets."""
+    lines = (text or "").splitlines()
+    kept, dropped, in_exclusions = [], [], False
+    for line in lines:
+        if re.match(r"^\s*#+\s", line):
+            in_exclusions = bool(re.match(r"^\s*#+\s*Exclusions\b", line, re.IGNORECASE))
+        bullet = re.sub(r"^\s*[-*\u2022]\s*", "", line).strip() if re.match(r"^\s*[-*\u2022]\s", line) else ""
+        if in_exclusions and bullet and _INCLUDED_SERVICE.search(bullet) and not _LIMITED_AMOUNT.search(bullet):
+            dropped.append(bullet)
+            continue
+        kept.append(line)
+    return ("\n".join(kept) if dropped else text), dropped
+
+
 def excluded_builds(items: Sequence[dict], written: dict[str, dict]) -> list[tuple[str, str]]:
     """(exclusion bullet, requirement id) where the exclusion rules out what a custom or partial item builds."""
     built = []
@@ -2549,6 +2694,10 @@ def review_notes(
         notes.append(f"RFP chapter \u201c{section['title']}\u201d ({', '.join(section['request_ids']) or 'no id'}) "
                      "was left out: it asks for no content beyond the other chapters.")
     systems = integration_names(outline, written)
+    platform = integration_systems(outline, written)[1]
+    if platform:
+        notes.append("Left out of the architecture and integration diagrams as part of the hosting platform, not "
+                     f"external systems: {', '.join(platform)}.")
     if systems:
         notes.append("External systems in the architecture diagram were named by AI from the integration "
                      f"requirements: {', '.join(systems)}. Check them.")
@@ -2556,6 +2705,12 @@ def review_notes(
         notes.append(f"Section {_section_name(request_id)} mentions \u201c{term}\u201d, which appears only in "
                      f"requirement(s) still to be confirmed ({', '.join(ids)}); check the text neither promises "
                      "nor excludes it.")
+    for request_id, entry in written.items():
+        if request_id.endswith(":assumptions_exclusions"):
+            for bullet in drop_included_service_exclusions((entry or {}).get("text") or "")[1]:
+                notes.append(f"Exclusion \u201c{bullet[:160]}\u201d was left out of the document: it excludes a "
+                             "service the scope table includes (training, testing, data migration, go-live or "
+                             "project management).")
     for bullet, requirement_id in excluded_builds(items, written):
         notes.append(f"Exclusion \u201c{bullet[:160]}\u201d seems to rule out what {requirement_id} builds as custom "
                      "work; reword or remove it.")

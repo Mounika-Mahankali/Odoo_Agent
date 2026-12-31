@@ -1,7 +1,9 @@
 """Phase 2 review: the consultant's decisions on workshop results, and how approved decisions flow back into phase 1.
 
 Answers (step 3). Every frozen question ends in one of two places: an approved answer (a confirmed fact) and/or an
-approved assumption (what we take for granted because the client did not answer). Nothing becomes a new question.
+approved assumption (what we take for granted because the client did not answer). An open point the consultant marks
+"ask the client again" gets a follow-up question in the next workshop round (api/workshop_rounds.py); once that
+follow-up is answered, the earlier assumption is dropped.
 Approved answers are attached to the requirements each question came from (`clarifications` on comparison items),
 so classification and estimates of exactly those items are redone with the client's answer; answers about an app or
 the project as a whole go into the project context. The proposal lists them as confirmed or assumed.
@@ -38,6 +40,8 @@ def suggested_answer_review(row: dict) -> dict:
     """What the consultant is offered for a question, from what the transcripts said (redacted wording)."""
     status, question = row["status"], row["question"]
     open_part = "" if _GENERIC_OPEN.search(row.get("open") or "") else (row.get("open") or "").strip()
+    if row.get("awaiting"):
+        return {"answer": "", "assumption": ""}  # Asked for a workshop that has not been processed yet.
     if status == "answered":
         return {"answer": row["answer"], "assumption": ""}
     if status == "partial":
@@ -60,9 +64,10 @@ def answer_review_rows(rows: Sequence[dict], stored: dict[str, dict]) -> list[di
         if decision:
             review = {"status": decision.get("status", "pending"), "answer": decision.get("answer", ""),
                       "assumption": decision.get("assumption", ""),
+                      "needs_clarity": bool(decision.get("needs_clarity")),
                       "changed_since_review": decision.get("based_on") != row["answer"]}
         else:
-            review = {"status": "pending", **suggestion, "changed_since_review": False}
+            review = {"status": "pending", **suggestion, "needs_clarity": False, "changed_since_review": False}
         result.append({**row, "review": review, "suggestion": suggestion})
     return result
 
@@ -79,21 +84,48 @@ def save_answer_reviews(stored: dict[str, dict], updates: Iterable[dict], rows: 
             "status": update["status"],
             "answer": " ".join((update.get("answer") or "").split()),
             "assumption": " ".join((update.get("assumption") or "").split()),
+            "needs_clarity": bool(update.get("needs_clarity")),
             "based_on": matched[question_id]["answer"],
         }
     return merged
 
 
+def answered_by_follow_up(questions: Sequence[dict], stored: dict[str, dict]) -> set[str]:
+    """Questions whose open part a later follow-up question got an approved answer for (directly or further down
+    the chain of follow-ups): their own assumption no longer applies."""
+    parents = {question["id"]: question_parents(question) for question in questions}
+    answered: set[str] = set()
+    for question in questions:
+        decision = stored.get(question["id"]) or {}
+        if decision.get("status") != "approved" or not decision.get("answer"):
+            continue
+        queue = list(parents.get(question["id"]) or [])
+        while queue:
+            current = queue.pop()
+            if current in answered:
+                continue
+            answered.add(current)
+            queue.extend(parents.get(current) or [])
+    return answered
+
+
+def question_parents(question: dict) -> list[str]:
+    """The earlier questions a follow-up asks about (one merged follow-up can cover several)."""
+    return list(question.get("parents") or ([question["parent"]] if question.get("parent") else []))
+
+
 def approved_answers(questions: Sequence[dict], stored: dict[str, dict]) -> list[dict]:
     """Approved decisions in question order, each with its question and the requirements it concerns."""
+    superseded = answered_by_follow_up(questions, stored)
     result = []
     for question in questions:
         decision = stored.get(question["id"]) or {}
-        if decision.get("status") != "approved" or not (decision.get("answer") or decision.get("assumption")):
+        assumption = "" if question["id"] in superseded else decision.get("assumption", "")
+        if decision.get("status") != "approved" or not (decision.get("answer") or assumption):
             continue
         result.append({"question_id": question["id"], "topic": question.get("topic") or "General",
                        "question": question["question"], "about": list(question.get("about") or []),
-                       "answer": decision.get("answer", ""), "assumption": decision.get("assumption", "")})
+                       "answer": decision.get("answer", ""), "assumption": assumption})
     return result
 
 
@@ -155,14 +187,17 @@ def clarification_key_part(item: dict) -> list:
 
 def proposal_clarifications(questions: Sequence[dict], stored: dict[str, dict]) -> list[dict]:
     """Every frozen question with its outcome for the proposal's clarifications section."""
+    superseded = answered_by_follow_up(questions, stored)
     rows = []
     for question in questions:
         decision = stored.get(question["id"]) or {}
         approved = decision.get("status") == "approved"
+        assumption = "" if question["id"] in superseded else decision.get("assumption", "")
         rows.append({
+            "question_id": question["id"], "round": int(question.get("round") or 1),
             "topic": question.get("topic") or "General", "question": question["question"],
             "answer": decision.get("answer", "") if approved else "",
-            "assumption": client_assumption(decision.get("assumption", "")) if approved else "",
+            "assumption": client_assumption(assumption) if approved and assumption else "",
             "outcome": ("confirmed" if decision.get("answer") else "assumed") if approved else "open",
         })
     return rows

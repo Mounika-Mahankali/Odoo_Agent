@@ -344,7 +344,7 @@ def render_search_settings(document_id: str) -> None:
 JOB_LABELS = {"odoo_search": "search", "odoo_classify": "classification", "effort_estimate": "estimate",
               "proposal": "proposal draft", "workshop_answers": "answer matching",
               "workshop_analysis": "workshop analysis", "user_stories": "user stories",
-              "workshop_refresh": "fit-gap update"}
+              "workshop_refresh": "fit-gap update", "next_questions": "question drafting"}
 FIT_LABELS = {
     "standard": "Standard",
     "configuration": "Configuration",
@@ -443,7 +443,7 @@ def render_job(document_id: str, kind: str) -> None:
         st.caption(
             f"Last workshop analysis finished {finished} UTC: {result.get('statements', 0)} statement(s) with "
             f"verified quotes; {result.get('confirmed', 0)} confirmed, {result.get('changed', 0)} changed, "
-            f"{result.get('removed', 0)} removed, {result.get('new', 0)} new requirement(s). Review them in tab 3."
+            f"{result.get('removed', 0)} removed, {result.get('new', 0)} new requirement(s). Review them in step 3."
         )
     elif kind == "user_stories":
         st.caption(
@@ -454,6 +454,9 @@ def render_job(document_id: str, kind: str) -> None:
         states = result.get("states") or {}
         st.caption(f"Last fit-gap update finished {finished} UTC: evidence and fit refreshed. "
                    f"{states.get('fit', 0)} fit(s) wait for your decision below.")
+    elif kind == "next_questions":
+        st.caption(f"Last question draft finished {finished} UTC: {result.get('follow_up', 0)} follow-up and "
+                   f"{result.get('discovery', 0)} discovery question(s).")
     else:
         counts = result.get("fit_counts") or {}
         summary = ", ".join(f"{FIT_LABELS.get(key, key)}: {count}" for key, count in counts.items())
@@ -1250,7 +1253,6 @@ def render_proposal(document_id: str, items: list[dict]) -> None:
 
 
 def render_requirement_review(document_id: str, groq_configured: bool) -> None:
-    st.divider()
     st.subheader("1. Extract requirements")
     try:
         response = requests.get(f"{API_URL}/api/rfps/{document_id}/requirements", timeout=15)
@@ -1286,8 +1288,6 @@ def render_requirement_review(document_id: str, groq_configured: bool) -> None:
         render_estimate(document_id, comparison_items)
         st.subheader("6. Draft the proposal")
         render_proposal(document_id, comparison_items)
-
-    render_phase2(document_id)
 
 
 TRANSCRIPT_TYPES = ["txt", "vtt", "srt", "docx", "pdf"]
@@ -1363,17 +1363,18 @@ def render_transcript_redaction(document_id: str, transcript: dict) -> None:
 
 
 def render_workshop_transcripts(document_id: str) -> None:
-    """Phase 2, tab 1: client workshop transcripts, their redaction and the two model passes."""
-    st.caption(
-        "After the deal is signed, add the transcripts of the client workshops: the meeting tool's TXT, VTT or SRT "
-        "export, or a DOCX or PDF. Audio files are not accepted. Each transcript is split into speaker segments "
-        "that later steps cite."
-    )
+    """Phase 2, step 1: client workshop transcripts, their redaction and the two model passes."""
+    rounds = get_json(f"/api/rfps/{document_id}/workshop-rounds", "Could not load the workshop rounds.") or {}
+    latest_round = int(rounds.get("current_round") or 1)
     with st.form(f"transcript-upload-{document_id}", clear_on_submit=True):
         upload = st.file_uploader("Transcript", type=TRANSCRIPT_TYPES, help=f"Up to {MAX_FILE_MB} MB.")
-        col_title, col_date = st.columns(2)
+        col_title, col_date, col_round = st.columns([2, 1, 1])
         title = col_title.text_input("Workshop title (optional)", placeholder="e.g. Finance workshop")
         meeting_date = col_date.date_input("Meeting date", value=None, format="YYYY-MM-DD")
+        workshop_round = col_round.selectbox(
+            "Workshop round", list(range(latest_round, 0, -1)), format_func=lambda number: f"Round {number}",
+            help="The round whose questions this workshop answers. A new round starts when you confirm its "
+                 "questions (step 5).")
         submitted = st.form_submit_button("Add transcript")
     if submitted:
         if upload is None:
@@ -1383,7 +1384,8 @@ def render_workshop_transcripts(document_id: str) -> None:
                 response = requests.post(
                     f"{API_URL}/api/rfps/{document_id}/transcripts",
                     files={"file": (upload.name, upload.getvalue(), upload.type or "application/octet-stream")},
-                    data={"title": title, "meeting_date": meeting_date.isoformat() if meeting_date else ""},
+                    data={"title": title, "meeting_date": meeting_date.isoformat() if meeting_date else "",
+                          "workshop_round": str(workshop_round)},
                     timeout=(5, 300),
                 )
                 if response.status_code >= 400:
@@ -1412,7 +1414,8 @@ def render_workshop_transcripts(document_id: str) -> None:
         return
 
     st.dataframe(
-        [{"Workshop": row["title"] or row["original_name"], "Meeting date": row["meeting_date"] or "",
+        [{"Round": row.get("workshop_round") or 1,
+          "Workshop": row["title"] or row["original_name"], "Meeting date": row["meeting_date"] or "",
           "Segments": row["segment_count"], "Speakers": len(row["speakers"] or []),
           "Status": "Approved" if row["status"] == "approved" else "Redaction to review"} for row in transcripts],
         hide_index=True, width="stretch",
@@ -1462,11 +1465,30 @@ def render_workshop_transcripts(document_id: str) -> None:
 
     if transcript["status"] == "approved":
         st.markdown("#### Process this workshop")
-        st.caption("Two passes, each independent: the answers to the client questions (tab 2) and the requirement "
-                   "changes with the workshop summary (tabs 3 and 5).")
+        st.caption("Run both: **a** finds the client's answers (you review them in step 2), **b** finds what the "
+                   "workshop changed in the requirements, plus a summary (you review them in step 3).")
         render_answer_matching(document_id, transcript_id, load_workshop_answers(document_id))
         render_workshop_analysis(document_id, transcript_id,
                                  get_json(f"/api/rfps/{document_id}/workshop-changes", "Could not load the analysis."))
+
+    if latest_round > 1:
+        with st.expander(f"Workshop round of this transcript (now round {transcript.get('workshop_round') or 1})"):
+            new_round = st.selectbox("Round", list(range(1, latest_round + 1)),
+                                     index=int(transcript.get("workshop_round") or 1) - 1,
+                                     format_func=lambda number: f"Round {number}", key=f"transcript-round-{transcript_id}")
+            st.caption("A workshop answers the questions of its round and of every earlier round. After a change, "
+                       "find its answers again.")
+            if st.button("Save round", key=f"transcript-round-save-{transcript_id}",
+                         disabled=new_round == int(transcript.get("workshop_round") or 1)):
+                try:
+                    moved = requests.put(f"{API_URL}/api/rfps/{document_id}/transcripts/{transcript_id}/round",
+                                         json={"workshop_round": new_round}, timeout=30)
+                    if moved.status_code >= 400:
+                        st.error(error_detail(moved, "Could not change the round."))
+                    else:
+                        st.rerun()
+                except requests.RequestException as error:
+                    st.error(f"Could not change the round: {error}")
 
     with st.expander("Delete this transcript"):
         confirm = st.checkbox("Delete the transcript and its approved text", key=f"transcript-del-ok-{transcript_id}")
@@ -1506,9 +1528,9 @@ def render_answer_matching(document_id: str, transcript_id: str, answers: dict |
     if entry.get("processed"):
         if entry.get("stale"):
             st.warning("The approved text changed since its answers were matched. Match the answers again.")
-        label = "Find the answers again"
+        label = "a. Find the answers again"
     else:
-        label = "Find answers to the client questions"
+        label = "a. Find answers to the client questions"
     frozen_note = ("" if answers.get("frozen") else
                    f" The {len(questions)} current question(s) are frozen as the list sent to the client the first time.")
     if st.button(label, key=f"answers-start-{transcript_id}", disabled=not groq_configured,
@@ -1549,11 +1571,14 @@ def render_workshop_answers(answers: dict) -> None:
     columns = st.columns(4)
     for column, status in zip(columns, ANSWER_STATUS_LABELS):
         column.metric(ANSWER_STATUS_LABELS[status], counts.get(status, 0))
+    awaiting = answers.get("awaiting") or 0
     st.caption(
-        f"{len(answers['questions'])} question(s) frozen on {(answers.get('frozen_at') or '')[:10]} as sent to the "
-        f"client, matched against {len(processed)} transcript(s). No new questions are written: what is not "
-        "discussed becomes an assumption (tab 2). The answer shown is the most complete one; between equally "
-        "complete ones, the one with more quoted client words, then the later workshop."
+        f"{len(answers['questions'])} question(s) sent to the client over {answers.get('current_round') or 1} "
+        f"round(s), matched against {len(processed)} transcript(s)"
+        + (f"; {awaiting} wait for the next round's workshop" if awaiting else "") + ". What is not discussed "
+        "becomes an assumption (step 2); step 5 then drafts the next round's questions where something still matters. The "
+        "answer shown is the most complete one; between equally complete ones, the one with more quoted client "
+        "words, then the later workshop."
     )
     stale = [row["title"] for row in processed if row.get("stale")]
     if stale:
@@ -1567,8 +1592,10 @@ def render_workshop_answers(answers: dict) -> None:
         best = row["sources"][row["best_source"]] if row.get("best_source") is not None else None
         quote = (best or {}).get("quotes", [{}])[0] if best and best.get("quotes") else {}
         rows.append({
-            "Q": row["question_id"], "Topic": row["topic"], "Question": row["local_question"],
-            "Status": ANSWER_STATUS_LABELS.get(row["status"], row["status"]), "Answer": row["answer"],
+            "Q": row["question_id"], "Round": row.get("round") or 1, "Topic": row["topic"],
+            "Question": row["local_question"],
+            "Status": (f"Waiting for round {row['round']}" if row.get("awaiting")
+                       else ANSWER_STATUS_LABELS.get(row["status"], row["status"])), "Answer": row["answer"],
             "Still open": row.get("open") or "",
             "Said by": " \u00b7 ".join(part for part in (quote.get("local_speaker"), quote.get("time"),
                                                        (best or {}).get("transcript")) if part),
@@ -1618,32 +1645,71 @@ def post_job(path: str, document_id: str, kind: str, failure: str, payload: dict
         st.info(f"A {JOB_LABELS[kind]} is already running for this RFP.")
 
 
+def step_intro(what: str, todo: str, done: str) -> None:
+    """The same three lines at the top of every phase-2 step, so anyone can follow the loop."""
+    with st.container(border=True):
+        st.markdown(f"**What this step does:** {what}  \n**What you do:** {todo}  \n**When it is done:** {done}")
+
+
+def render_changes_step(document_id: str) -> None:
+    render_workshop_changes(document_id)
+    st.markdown("#### Contradictions between workshops")
+    render_contradictions(document_id)
+
+
+def render_report_step(document_id: str) -> None:
+    st.markdown("#### User stories")
+    render_user_stories(document_id)
+    st.markdown("#### Workshop summary")
+    render_workshop_summary(document_id)
+    st.markdown("#### Questions the workshops did not answer")
+    render_gaps(document_id)
+
+
+PHASE2_STEPS = [
+    ("1 \u00b7 Add transcript",
+     "brings a workshop transcript in (TXT, VTT, SRT, DOCX or PDF; no audio) and lets the AI read it.",
+     "upload the transcript and pick its round, check the masked text and approve it, then run "
+     "**a. Find answers** and **b. Find requirement changes**.",
+     "both passes have finished. Go to step 2.", "render_workshop_transcripts"),
+    ("2 \u00b7 Review answers",
+     "shows what the client answered to each question, with quotes from the transcript, and the assumption we "
+     "make where they did not answer.",
+     "approve or correct each answer and assumption, then save. Tick **Must ask** only for a point the client "
+     "must answer in the next workshop.",
+     "no row is left as not reviewed. Go to step 3.", "render_answer_review"),
+    ("3 \u00b7 Review requirement changes",
+     "lists what the workshop changed compared with the RFP: requirements changed, dropped or newly asked for, "
+     "and anything two workshops said differently.",
+     "accept or reject each finding, then save. Settle any contradiction shown at the bottom.",
+     "every finding has a decision. Go to step 4.", "render_changes_step"),
+    ("4 \u00b7 Update fit & estimate",
+     "redoes the Odoo fit and the hours of only the requirements that steps 2 and 3 changed.",
+     "run the four parts in order: search and classify, review the fit, estimate, review the hours.",
+     "it says everything is classified and estimated. Go to step 5.", "render_workshop_refresh"),
+    ("5 \u00b7 Next questions & proposal",
+     "finds what the client still has to answer and drafts the next proposal version.",
+     "draft the next questions and untick any you do not want to ask, then draft the proposal. If questions are "
+     "left, confirm them and hold the next workshop: back to step 1 with its transcript.",
+     "it says nothing is left to ask. That proposal version is the final one.", "render_rounds"),
+    ("6 \u00b7 Report & user stories",
+     "prepares the documents for your team and for phase 3: user stories, the workshop report and summary.",
+     "write the user stories, then download the workshop report and the user stories.",
+     "optional; do it when the workshop rounds are finished.", "render_report_step"),
+]
+
+
 def render_phase2(document_id: str) -> None:
     """Phase 2: requirement gathering from the client workshops, after the deal is signed."""
-    st.divider()
-    st.subheader("Phase 2 \u00b7 Requirement gathering")
-    st.caption(
-        "After the deal is signed: add the workshop transcripts, match them to the questions sent to the client, "
-        "review the answers and the requirement changes, then export the workshop report and the user stories. "
-        "No new questions are written: every question ends as a confirmed answer or an assumption."
-    )
-    tabs = st.tabs(["1 \u00b7 Transcripts", "2 \u00b7 Answers review", "3 \u00b7 Requirement changes",
-                    "4 \u00b7 Update fit & estimate", "5 \u00b7 Contradictions & gaps", "6 \u00b7 Summary",
-                    "7 \u00b7 User stories & exports"])
-    with tabs[0]:
-        render_workshop_transcripts(document_id)
-    with tabs[1]:
-        render_answer_review(document_id)
-    with tabs[2]:
-        render_workshop_changes(document_id)
-    with tabs[3]:
-        render_workshop_refresh(document_id)
-    with tabs[4]:
-        render_contradictions(document_id)
-    with tabs[5]:
-        render_workshop_summary(document_id)
-    with tabs[6]:
-        render_user_stories(document_id)
+    st.caption("After the deal is signed. For every workshop, go through steps 1 to 5; repeat until step 5 says "
+               "nothing is left to ask. Step 6 is for the documents at the end.")
+    tabs = st.tabs([step[0] for step in PHASE2_STEPS], key=f"phase2-step-{document_id}", on_change="rerun")
+    for tab, (_label, what, todo, done, renderer) in zip(tabs, PHASE2_STEPS):
+        with tab:
+            if tab.open is False:
+                continue
+            step_intro(what[0].upper() + what[1:], todo[0].upper() + todo[1:], done[0].upper() + done[1:])
+            globals()[renderer](document_id)
 
 
 def render_workshop_analysis(document_id: str, transcript_id: str, changes: dict | None) -> None:
@@ -1651,7 +1717,8 @@ def render_workshop_analysis(document_id: str, transcript_id: str, changes: dict
     entry = next((row for row in (changes or {}).get("transcripts") or [] if row["id"] == transcript_id), {})
     if entry.get("stale"):
         st.warning("The approved text changed since this workshop was analysed. Analyse it again.")
-    label = "Analyse requirements and summary again" if entry.get("analysed") else "Analyse requirements and summary"
+    label = ("b. Find requirement changes and summary again" if entry.get("analysed")
+             else "b. Find requirement changes and summary")
     if st.button(label, key=f"analysis-start-{transcript_id}", disabled=not groq_configured,
                  help=f"Sends the approved redacted transcript to {LLM_NAME} in parts: what the client confirmed, "
                       "changed, dropped or newly asked for, and a summary by topic. Every statement must quote the "
@@ -1669,17 +1736,17 @@ def render_answer_review(document_id: str) -> None:
         st.success(note)
     answers = load_workshop_answers(document_id)
     if not answers or not any(row.get("processed") for row in answers.get("transcripts") or []):
-        st.info("Match the answers of an approved transcript first (tab 1).")
+        st.info("Find the answers of an approved transcript first (step 1, a).")
         return
     render_workshop_answers(answers)
     st.markdown("#### Your review: answers and assumptions")
     reviewed = answers.get("reviewed") or {}
     st.caption(
         f"{reviewed.get('approved', 0)} approved, {reviewed.get('rejected', 0)} rejected, "
-        f"{reviewed.get('pending', 0)} not reviewed. Approve what the client confirmed (the answer) and what we take "
-        "for granted where the client did not answer (the assumption). Approved answers are attached to the "
-        "requirements each question came from; tab 4 then redoes the fit and estimate of exactly those "
-        "requirements with the client's answer, without writing new questions."
+        f"{reviewed.get('pending', 0)} not reviewed. The answer is what the client confirmed; the assumption is "
+        "what the proposal takes for granted where they did not answer. Approved answers update the requirements "
+        "they belong to (step 4 redoes their fit and hours). Step 5 decides by itself what to ask next; tick "
+        "\u201cMust ask\u201d only to force a question."
     )
     rows = answers["questions"]
     changed = [row["question_id"] for row in rows if row["review"]["changed_since_review"]]
@@ -1690,20 +1757,31 @@ def render_answer_review(document_id: str) -> None:
     shown = [row for row in rows if row["review"]["status"] in show]
     table = [{
         "Q": row["question_id"], "Question": row["local_question"],
-        "Found": ANSWER_STATUS_LABELS.get(row["status"], row["status"]),
+        "Asked in": ", ".join(f"R{number}" for number in row.get("asked_in") or [row.get("round") or 1]),
+        "Found": (f"Waiting for round {row['round']}" if row.get("awaiting")
+                  else ANSWER_STATUS_LABELS.get(row["status"], row["status"])),
         "Decision": row["review"]["status"],
         "Confirmed answer": row["review"]["local_answer"],
         "Assumption": row["review"]["local_assumption"],
+        "Must ask": bool(row["review"].get("needs_clarity")),
+        "Follow-up": row.get("followed_up_by") or "",
     } for row in shown]
     edited = st.data_editor(
         table, hide_index=True, width="stretch", key=f"answer-review-editor-{document_id}-{'-'.join(show)}",
         column_config={
             "Q": st.column_config.TextColumn(disabled=True, width="small"),
             "Question": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Asked in": st.column_config.TextColumn(disabled=True, width="small",
+                                                    help="The rounds this point was asked in (R1 = phase 1)."),
             "Found": st.column_config.TextColumn(disabled=True, width="small"),
             "Decision": st.column_config.SelectboxColumn(options=list(REVIEW_LABELS), required=True, width="small"),
             "Confirmed answer": st.column_config.TextColumn(width="large"),
             "Assumption": st.column_config.TextColumn(width="large"),
+            "Must ask": st.column_config.CheckboxColumn(
+                width="small", help="Always ask the client about this in the next round (step 5), even if the agent "
+                                    "would not."),
+            "Follow-up": st.column_config.TextColumn(disabled=True, width="small",
+                                                     help="The follow-up question already sent for this point."),
         },
     )
     if hasattr(edited, "to_dict"):
@@ -1713,13 +1791,15 @@ def render_answer_review(document_id: str) -> None:
 
     def update(row: dict, status: str) -> dict:
         return {"question_id": row["Q"], "status": status, "answer": row["Confirmed answer"] or "",
-                "assumption": row["Assumption"] or ""}
+                "assumption": row["Assumption"] or "", "needs_clarity": bool(row.get("Must ask"))}
 
     if col_save.button("Save review", key=f"answer-review-save-{document_id}", type="primary"):
         updates = [update(row, row["Decision"]) for row in edited
-                   if (row["Decision"], row["Confirmed answer"] or "", row["Assumption"] or "") != (
+                   if (row["Decision"], row["Confirmed answer"] or "", row["Assumption"] or "",
+                       bool(row.get("Must ask"))) != (
                        by_id[row["Q"]]["review"]["status"], by_id[row["Q"]]["review"]["local_answer"],
-                       by_id[row["Q"]]["review"]["local_assumption"])
+                       by_id[row["Q"]]["review"]["local_assumption"],
+                       bool(by_id[row["Q"]]["review"].get("needs_clarity")))
                    or by_id[row["Q"]]["review"].get("changed_since_review")]
         save_answer_review(document_id, updates)
     if col_all.button("Approve every shown row as it is", key=f"answer-review-all-{document_id}"):
@@ -1745,7 +1825,7 @@ def save_answer_review(document_id: str, updates: list[dict]) -> None:
     result = saved.json()
     st.session_state[f"answer-review-note-{document_id}"] = (
         f"Saved {result['saved']} decision(s). {result['items_updated']} requirement(s) now carry new client "
-        "answers. Update their fit and estimate in tab 4 (only those are redone).")
+        "answers. Update their fit and estimate in step 4 (only those are redone).")
     st.rerun()
 
 
@@ -1757,7 +1837,7 @@ def render_workshop_changes(document_id: str) -> None:
         return
     analysed = [row for row in changes["transcripts"] if row["analysed"]]
     if not analysed:
-        st.info("Analyse an approved transcript first (tab 1: Analyse requirements and summary).")
+        st.info("Find the requirement changes of an approved transcript first (step 1, b).")
         return
     counts = changes["counts"]
     columns = st.columns(4)
@@ -1770,7 +1850,7 @@ def render_workshop_changes(document_id: str) -> None:
         "Each finding compares what the client said in a workshop with the requirement from the RFP. Accepting a "
         "finding changes phase 1 once: a changed requirement is compared and estimated with the workshop wording "
         "(the RFP wording is kept for reference), a removed one is rejected, a new need is added as an approved "
-        "requirement. Then update the fit and estimate of the changed items in tab 4."
+        "requirement. Then update the fit and estimate of the changed items in step 4."
     )
     show = st.multiselect("Show", [kind for kind in FINDING_LABELS], default=["changed", "removed", "new"],
                           format_func=FINDING_LABELS.get, key=f"changes-filter-{document_id}")
@@ -1830,7 +1910,7 @@ def render_workshop_changes(document_id: str) -> None:
         if result["added"]:
             note += f" Added {', '.join(result['added'])}."
         if result["applied"]:
-            note += " Update the fit and estimate of the changed items in tab 4."
+            note += " Update the fit and estimate of the changed items in step 4."
         st.session_state[f"changes-note-{document_id}"] = note
         st.rerun()
     note = st.session_state.pop(f"changes-note-{document_id}", None)
@@ -1855,14 +1935,13 @@ def render_workshop_refresh(document_id: str) -> None:
     if data is None:
         return
     st.caption(
-        "Approved answers (tab 2) and accepted requirement changes (tab 3) make the fit and the estimate of exactly "
-        "those requirements out of date. Update them here in four steps; nothing else is redone and no question is "
-        "asked again. The results also show in phase 1 steps 3\u20135, and the proposal and workshop report use them."
+        "Approved answers (step 2) and accepted requirement changes (step 3) make the fit and the estimate of exactly "
+        "those requirements out of date. Nothing else is redone. The results also show in phase 1 steps 3\u20135."
     )
     counts = data["counts"]
     rows = data["rows"]
     if not rows:
-        st.info("Nothing to update yet. Approve answers in tab 2 or accept requirement changes in tab 3 first.")
+        st.info("Nothing to update yet. Approve answers in step 2 or accept requirement changes in step 3 first.")
         return
     metrics = st.columns(5)
     metrics[0].metric("To search & classify", counts["search"] + counts["classify"])
@@ -1988,8 +2067,8 @@ def render_workshop_refresh(document_id: str) -> None:
                        "Hours now": st.column_config.NumberColumn(format="%.1f")},
     )
     if all(row["state"] == "done" for row in rows):
-        st.success("Everything the workshops changed is classified and estimated. Draft the proposal again in "
-                   "phase 1 step 6 to see the updated scope and price.")
+        st.success("Everything the workshops changed is classified and estimated. Go to step 5 for the next "
+                   "questions and the new proposal version.")
 
 
 # Tab 5 ---------------------------------------------------------------------------------------------------------
@@ -1998,21 +2077,6 @@ def render_contradictions(document_id: str) -> None:
     data = get_json(f"/api/rfps/{document_id}/workshop-contradictions", "Could not load the contradictions.")
     if data is None:
         return
-    st.markdown("#### RFP versus workshops")
-    rfp_rows = data["rfp_vs_workshop"]
-    if rfp_rows:
-        st.dataframe([{
-            "Finding": row["label"], "Requirement": row.get("requirement_id"),
-            "Type": FINDING_LABELS.get(row["type"], row["type"]),
-            "RFP says": row["local"]["rfp_says"] or row["local"]["requirement_text"],
-            "Workshop says": row["local"]["workshop_says"] or row["local"]["proposed_text"],
-            "Decision": REVIEW_LABELS.get(row["review"]["status"]),
-        } for row in rfp_rows], hide_index=True, width="stretch")
-        st.caption("Decide on these in tab 3.")
-    else:
-        st.caption("No requirement was changed or removed in the analysed workshops.")
-
-    st.markdown("#### Between workshops")
     if data["conflicts_stale"]:
         st.warning("What the workshops said changed since the last check.")
     if st.button("Check for contradictions between workshops now", key=f"conflicts-check-{document_id}",
@@ -2053,16 +2117,20 @@ def render_contradictions(document_id: str) -> None:
             if put_json(f"/api/rfps/{document_id}/workshop-contradictions/review", {"updates": updates},
                         "Could not save."):
                 st.rerun()
-        st.caption("Resolve a contradiction by accepting the right finding or answer in tabs 2 and 3; note here how "
-                   "it was settled.")
+        st.caption("Settle a contradiction by accepting the right answer (step 2) or finding (above), then mark it "
+                   "resolved here with a note.")
     elif data.get("checked_at"):
         st.caption(f"No contradictions found (checked {data['checked_at'][:16].replace('T', ' ')} UTC).")
     else:
         st.caption("Not checked yet: it needs two or more processed workshops that discuss the same subject.")
 
-    st.markdown("#### Gaps: assumptions instead of answers")
+
+def render_gaps(document_id: str) -> None:
+    data = get_json(f"/api/rfps/{document_id}/workshop-contradictions", "Could not load the assumptions.")
+    if data is None:
+        return
     st.caption(f"{data['not_discussed']} question(s) were not discussed in any workshop. They are not asked again: "
-               "each becomes an assumption in the proposal and the workshop report once you approve it in tab 2.")
+               "each becomes an assumption in the proposal and the workshop report once you approve it in step 2.")
     if data["assumptions"]:
         st.dataframe([{"Q": row["question_id"], "Topic": row["topic"], "Question": row["question"],
                        "Found": ANSWER_STATUS_LABELS.get(row["status"], row["status"]),
@@ -2079,7 +2147,7 @@ def render_workshop_summary(document_id: str) -> None:
         return
     analysed = [row for row in changes["transcripts"] if row["analysed"]]
     if not analysed:
-        st.info("Analyse an approved transcript first (tab 1: Analyse requirements and summary).")
+        st.info("Find the requirement changes of an approved transcript first (step 1, b).")
         return
     for transcript in analysed:
         date = f" \u00b7 {transcript['meeting_date']}" if transcript.get("meeting_date") else ""
@@ -2092,7 +2160,7 @@ def render_workshop_summary(document_id: str) -> None:
                     for note in topic.get(kind) or []:
                         segment = f" ({note['segment']})" if note.get("segment") else ""
                         st.markdown(f"- *{label}:* {escape_html(note['text'])}{segment}")
-    st.caption("Names are shown restored for you only. The full summary is also in the workshop report (tab 7).")
+    st.caption("Names are shown restored for you only. The full summary is also in the workshop report.")
 
 
 # Tab 7 ---------------------------------------------------------------------------------------------------------
@@ -2160,6 +2228,348 @@ def render_user_stories(document_id: str) -> None:
                                    key=f"download-{path}-{document_id}")
 
 
+# Tab 8 ---------------------------------------------------------------------------------------------------------
+
+KIND_LABELS = {"rfp": "Phase 1 question", "follow_up": "Follow-up", "from_answer": "Raised by an answer",
+               "discovery": "New discovery",
+               "manual": "Added by you"}
+
+
+def fetch_file(path: str, params: dict | None = None) -> bytes | None:
+    try:
+        response = requests.get(f"{API_URL}{path}", params=params, timeout=120)
+        response.raise_for_status()
+        return response.content
+    except requests.RequestException:
+        return None
+
+
+def render_rounds(document_id: str) -> None:
+    """Phase 2, step 5: the next round's questions and the proposal version after each workshop round."""
+    note = st.session_state.pop(f"rounds-note-{document_id}", None)
+    if note:
+        st.success(note)
+    rounds = get_json(f"/api/rfps/{document_id}/workshop-rounds", "Could not load the workshop rounds.")
+    if rounds is None:
+        return
+    if not rounds["frozen"]:
+        st.info("Find the answers of a workshop transcript first (step 1, a): that starts round 1 with the "
+                "phase-1 questions.")
+        return
+    with st.expander(f"Workshop rounds so far ({len(rounds['rounds'])})"):
+        render_round_table(document_id, rounds)
+    render_next_questions(document_id, rounds)
+    render_proposal_version(document_id, rounds)
+
+
+def render_round_table(document_id: str, rounds: dict) -> None:
+    st.dataframe([{
+        "Round": row["round"], "Questions": row["questions"],
+        "Of which": ", ".join(f"{count} {KIND_LABELS[kind].lower()}" for kind, count in row["by_kind"].items() if count),
+        "Confirmed on": (row["sent_at"] or "")[:10], "Workshops": ", ".join(row["workshops"]) or "none yet",
+        "Processed": "Yes" if row["processed"] else "No",
+    } for row in rounds["rounds"]], hide_index=True, width="stretch")
+    for row in rounds["rounds"]:
+        if row["questions"] and row["round"] > 1:
+            content = fetch_file(f"/api/rfps/{document_id}/workshop-rounds/{row['round']}/questions.docx")
+            if content:
+                st.download_button(f"Download round {row['round']} questions (.docx)", content,
+                                   file_name=f"questions-round-{row['round']}.docx", mime=DOCX_MIME,
+                                   key=f"round-questions-{row['round']}-{document_id}")
+
+
+def render_proposal_version(document_id: str, rounds: dict) -> None:
+    st.markdown("#### Proposal after this round")
+    proposal = get_json(f"/api/rfps/{document_id}/proposal", "Could not load the proposal.")
+    if proposal is None:
+        return
+    next_version = proposal.get("next_version") or 1
+    current = proposal.get("version")
+    completed = rounds.get("completed_round") or 0
+    st.caption(
+        f"Version v{next_version} is the proposal after round {completed}'s workshop"
+        if completed else "Version v1 is the proposal before the workshops"
+    )
+    st.caption("The proposal's last annexure, \u201cOpen clarifications\u201d, lists the questions ticked above; with "
+               "none left it is left out and this version is the final one. Rates, licences and modules are set in "
+               "phase 1, step 6. Drafting again in the same round replaces that round's version; earlier versions "
+               "are kept.")
+    targets = len(rounds["point_targets"]) + len(rounds["discovery_targets"])
+    draft = rounds.get("draft")
+    if targets and not draft:
+        st.warning("The next round's questions are not drafted yet: draft them above first, otherwise the open "
+                   "clarifications annexure has only a placeholder.")
+    elif draft and sum((rounds.get("not_in_draft") or {}).values()):
+        st.warning("Something changed since the next round's questions were drafted: draft them again above first.")
+    elif draft and not any(row.get("include") and row.get("question") for row in draft["questions"]):
+        unticked = [row for row in draft["questions"] if row.get("impact") == "high" and row.get("question")]
+        if unticked:
+            st.warning(f"{len(unticked)} high-impact question(s) above are unticked, so the proposal treats them as "
+                       "settled by its assumptions and has no open clarifications. Tick the ones the client must "
+                       "still answer, save, and draft the proposal again.")
+        else:
+            st.info("No open questions: the proposal leaves out the open clarifications annexure and is final.")
+    elif not targets and not draft and not any(row["round"] > completed for row in rounds["rounds"]
+                                               if row["questions"]):
+        st.info("No open questions: the proposal leaves out the open clarifications annexure and is final.")
+    if st.button(f"Draft proposal v{next_version}" if current != next_version else f"Draft proposal v{next_version} again",
+                 key=f"rounds-proposal-{document_id}", type="primary", disabled=not groq_configured):
+        post_job(f"/api/rfps/{document_id}/proposal", document_id, "proposal", "Could not start the proposal draft.")
+    render_job(document_id, "proposal")
+
+    versions = proposal.get("versions") or []
+    if not versions:
+        if proposal.get("files"):
+            st.caption("The last draft was made before versions were kept: draft again to save it as a version.")
+        return
+    labels = {f"v{entry['version']} \u00b7 after round {entry['round']}" if entry["round"]
+              else f"v{entry['version']} \u00b7 before the workshops": entry for entry in reversed(versions)}
+    chosen = labels[st.selectbox("Version", list(labels), key=f"rounds-version-{document_id}")]
+    number = chosen["version"]
+    st.caption(f"Drafted {(chosen.get('generated_at') or '')[:16].replace('T', ' ')} UTC.")
+    files = chosen.get("files") or {}
+    kinds = [("proposal", "Proposal (.docx)", "docx", DOCX_MIME), ("proposal_pdf", "Proposal (.pdf)", "pdf",
+                                                                     "application/pdf"),
+             ("commercial", "Commercial (.docx)", "docx", DOCX_MIME)]
+    kinds = [kind for kind in kinds if kind[0] in files]
+    columns = st.columns(max(len(kinds), 1) + 1)
+    for column, (kind, label, extension, mime) in zip(columns, kinds):
+        content = fetch_file(f"/api/rfps/{document_id}/proposal/file", {"kind": kind, "version": number})
+        if content:
+            column.download_button(f"Download v{number} {label}", content,
+                                   file_name=f"{kind.removesuffix('_pdf')}-v{number}.{extension}", mime=mime,
+                                   key=f"rounds-file-{kind}-{number}-{document_id}")
+
+    changes = proposal.get("changes") if number == current else None
+    if number != current:
+        st.caption("\u201cWhat changed\u201d is shown for the latest version.")
+        return
+    if not changes or not changes.get("comparison"):
+        st.caption("No earlier version is saved, so there is nothing to compare this version with yet.")
+        return
+    comparison, previous = changes["comparison"], changes["previous"]
+    st.markdown(f"##### What changed since v{previous}")
+    content = fetch_file(f"/api/rfps/{document_id}/proposal/changes.docx", {"version": number})
+    if content:
+        columns[-1].download_button(f"Download what changed v{previous}\u2192v{number} (.docx)", content,
+                                    file_name=f"what-changed-v{previous}-v{number}.docx", mime=DOCX_MIME,
+                                    key=f"rounds-changes-{number}-{document_id}")
+    if comparison.get("unchanged"):
+        st.info(f"v{number} has the same scope, figures and answers as v{previous}.")
+        return
+    if comparison["figures"]:
+        st.dataframe([{"Item": row["label"], f"v{previous}": row["old"], f"v{number}": row["new"]}
+                      for row in comparison["figures"]], hide_index=True, width="stretch")
+    if comparison["modules_added"] or comparison["modules_removed"]:
+        st.markdown("**Modules**: " + "; ".join(
+            [f"added {module}" for module in comparison["modules_added"]]
+            + [f"removed {module}" for module in comparison["modules_removed"]]))
+    sections = [("requirements_added", "Requirements added"), ("requirements_changed", "Requirements changed"),
+                ("requirements_removed", "Requirements removed")]
+    for key, title in sections:
+        rows = comparison[key]
+        if not rows:
+            continue
+        with st.expander(f"{title} ({len(rows)})"):
+            if key == "requirements_changed":
+                st.dataframe([{"#": row["id"], f"In v{previous}": f"{row['old_text']} ({row['old_fit']})",
+                               f"In v{number}": f"{row['new_text']} ({row['new_fit']})"} for row in rows],
+                             hide_index=True, width="stretch")
+            else:
+                st.dataframe([{"#": row["id"], "Requirement": row["text"], "Delivered as": row["fit"]}
+                              for row in rows], hide_index=True, width="stretch")
+    for key, title in (("newly_confirmed", "Now confirmed by the client"), ("new_assumptions", "New assumptions")):
+        if comparison[key]:
+            with st.expander(f"{title} ({len(comparison[key])})"):
+                for question in comparison[key]:
+                    st.markdown(f"- {question}")
+
+
+def render_next_questions(document_id: str, rounds: dict) -> None:
+    next_round = rounds["current_round"] + 1
+    st.markdown(f"#### Questions for the next workshop (round {next_round})")
+    points, discoveries = rounds["point_targets"], rounds["discovery_targets"]
+    opened = [row for row in points if row["mode"] == "open"]
+    answered = [row for row in points if row["mode"] == "answered"]
+    col_open, col_answered, col_discovery = st.columns(3)
+    col_open.metric("Open points to look at", len(opened))
+    col_answered.metric("Answers to look at", len(answered))
+    col_discovery.metric("New or changed requirements", len(discoveries))
+    st.caption(
+        "The agent looks at everything the workshops reached: the missing part of each partly answered, deferred or "
+        "undiscussed question; each answer, for something new it brings up (\u201cwe use BioTime\u201d \u2192 does it "
+        "have an export?); and each requirement a workshop added or changed. A question is kept only when the "
+        "unknown blocks the setup or changes scope or price; otherwise the agreed assumption stands. Each point is "
+        "looked at once, and again only when a later workshop changes it. Tick \u201cMust ask\u201d in step 2 to force "
+        "a question."
+    )
+    if points:
+        with st.expander(f"Questions to look at ({len(points)})"):
+            st.dataframe([{"Q": row["question_id"], "Look for": "Missing part" if row["mode"] == "open"
+                           else "New point in the answer", "Must ask": "Yes" if row["forced"] else "",
+                           "Asked in": ", ".join(f"R{n}" for n in row["asked_in"]), "Question": row["local_question"],
+                           "Client said": row["local_answer"],
+                           "Still open": row["local_open"] if row["mode"] == "open" else ""} for row in points],
+                         hide_index=True, width="stretch")
+    if discoveries:
+        with st.expander(f"New or changed requirements to look at ({len(discoveries)})"):
+            st.dataframe([{"#": row["requirement_id"], "Change": row["change"].capitalize(), "Module": row["module"],
+                           "Requirement": row["local_text"]} for row in discoveries], hide_index=True, width="stretch")
+    draft = rounds.get("draft")
+    pending = sum((rounds.get("not_in_draft") or {}).values())
+    if points or discoveries:
+        if draft and pending:
+            st.warning(f"{pending} point(s) changed or were added since the draft: draft again to include them.")
+        elif draft:
+            st.caption("The draft below covers everything listed above.")
+        if st.button("Draft again" if draft else "Look at them and draft the questions",
+                     key=f"rounds-draft-{document_id}", disabled=not groq_configured,
+                     help=f"About one {LLM_NAME} request per eight points. A new draft replaces the current one."):
+            post_job(f"/api/rfps/{document_id}/workshop-rounds/draft", document_id, "next_questions",
+                     "Could not start drafting the questions.")
+    elif not draft:
+        st.success("Nothing left to ask: every question and every new or changed requirement has been looked at, and "
+                   "what is still open is covered by agreed assumptions. The latest proposal version is the one to "
+                   "agree on.")
+    render_job(document_id, "next_questions")
+
+    if draft:
+        counts = draft.get("counts") or {}
+        checked = (f"Looked at {counts.get('open_checked', 0)} open point(s), {counts.get('answered_checked', 0)} "
+                   f"answer(s) and {counts.get('requirements_checked', 0)} new or changed requirement(s)")
+        if not draft["questions"]:
+            st.success(f"No questions needed for round {draft['round']}. {checked}: everything is clarified or "
+                       "covered by agreed assumptions, so the latest proposal version can be treated as final.")
+            if st.button("Close: nothing to ask", key=f"rounds-settle-empty-{document_id}", type="primary",
+                         help="Keeps the assumptions; these points are not offered again unless a workshop changes "
+                              "them."):
+                settle_round_draft(document_id)
+        else:
+            st.markdown(
+                f"**Draft for round {draft['round']}** \u00b7 {counts.get('follow_up', 0)} follow-up, "
+                f"{counts.get('from_answer', 0)} raised by an answer, {counts.get('discovery', 0)} new discovery"
+                + (f" \u00b7 {counts['optional']} optional (unticked)" if counts.get("optional") else ""))
+            left_out = [f"{counts[key]} {label}" for key, label in (
+                ("low_impact", "low-impact detail(s) left to the analysis"),
+                ("merged", "question(s) merged into others that ask the same"),
+                ("repeats", "repeat(s) of questions already asked")) if counts.get(key)]
+            st.caption(f"{checked}; the rest needs no question." + (f" Left out: {', '.join(left_out)}." if left_out
+                                                                    else "")
+                       + " Ticked rows have a high impact (they block the setup or can change scope or price); "
+                       "unticked rows are optional.")
+            render_draft_editor(document_id, draft, next_round)
+    if not draft or not draft["questions"]:
+        with st.expander(f"Start round {next_round} without questions"):
+            st.caption("For a workshop that is planned anyway: transcripts added from now on belong to round "
+                       f"{next_round}, and the proposal after it becomes the next version.")
+            if st.button(f"Start round {next_round}", key=f"rounds-empty-{document_id}"):
+                send_round(document_id, False)
+
+
+def render_draft_editor(document_id: str, draft: dict, next_round: int) -> None:
+    table = [{"Include": row.get("include", True), "Kind": KIND_LABELS.get(row["kind"], row["kind"]),
+              "Impact": (row.get("impact") or "").capitalize(),
+              "Topic": row.get("topic") or "", "Question": row["local_question"],
+              "Earlier question": row.get("earlier_question") or "",
+              "Relates to": ", ".join(row.get("about") or []), "Check": " ".join(row.get("flags") or []),
+              "id": row["id"]} for row in draft["questions"]]
+    edited = st.data_editor(
+        table, hide_index=True, width="stretch", num_rows="dynamic", key=f"rounds-draft-editor-{document_id}",
+        column_order=["Include", "Kind", "Impact", "Topic", "Question", "Earlier question", "Relates to", "Check"],
+        column_config={
+            "Include": st.column_config.CheckboxColumn(width="small"),
+            "Kind": st.column_config.TextColumn(disabled=True, width="small"),
+            "Impact": st.column_config.TextColumn(disabled=True, width="small"),
+            "Topic": st.column_config.TextColumn(width="small"),
+            "Question": st.column_config.TextColumn(width="large"),
+            "Earlier question": st.column_config.TextColumn(disabled=True, width="medium"),
+            "Relates to": st.column_config.TextColumn(width="small"),
+            "Check": st.column_config.TextColumn(disabled=True, width="medium"),
+        },
+    )
+    if hasattr(edited, "to_dict"):
+        edited = edited.to_dict("records")
+    st.caption("Edit the wording, untick what you do not want to ask (its assumption stands), or add a row for a "
+               "question of your own. You see original names; the saved text keeps the redaction placeholders for "
+               "names already known.")
+
+    def updates() -> list[dict]:
+        rows = []
+        for row in edited:
+            if not (row.get("Question") or "").strip():
+                continue
+            rows.append({"id": row.get("id") or None, "question": row.get("Question") or "",
+                         "topic": row.get("Topic") or "", "include": bool(row.get("Include", True)),
+                         "about": [part.strip() for part in (row.get("Relates to") or "").split(",") if part.strip()]})
+        return rows
+
+    col_save, col_send, col_close = st.columns(3)
+    if col_save.button("Save the draft", key=f"rounds-draft-save-{document_id}"):
+        if save_round_draft(document_id, updates()):
+            st.session_state[f"rounds-note-{document_id}"] = "Draft saved."
+            st.rerun()
+    confirm = col_send.checkbox(f"These are the final questions for round {next_round}",
+                                key=f"rounds-send-ok-{document_id}")
+    if col_send.button(f"Confirm round {next_round} questions", key=f"rounds-send-{document_id}", type="primary",
+                       disabled=not confirm,
+                       help="Sends nothing to anyone. It records the ticked questions as the ones asked in workshop "
+                            f"{next_round}, so its transcripts can be uploaded as round {next_round} and matched "
+                            "against them, and they are not drafted again."):
+        if save_round_draft(document_id, updates()):
+            send_round(document_id, True)
+    if col_close.button("Close without asking", key=f"rounds-settle-{document_id}",
+                        help="No new round: the assumptions stand, and these points are not offered again unless "
+                             "a workshop changes them."):
+        settle_round_draft(document_id)
+
+
+def settle_round_draft(document_id: str) -> None:
+    try:
+        settled = requests.post(f"{API_URL}/api/rfps/{document_id}/workshop-rounds/settle", timeout=60)
+    except requests.RequestException as error:
+        st.error(f"Could not close the draft: {error}")
+        return
+    if settled.status_code >= 400:
+        st.error(error_detail(settled, "Could not close the draft."))
+        return
+    result = settled.json()
+    st.session_state[f"rounds-note-{document_id}"] = (
+        f"Closed: {result['points']} question(s) and {result['requirements']} requirement(s) are settled with their "
+        "assumptions.")
+    st.rerun()
+
+
+def save_round_draft(document_id: str, rows: list[dict]) -> bool:
+    try:
+        saved = requests.put(f"{API_URL}/api/rfps/{document_id}/workshop-rounds/draft", json={"questions": rows},
+                             timeout=60)
+    except requests.RequestException as error:
+        st.error(f"Could not save the draft: {error}")
+        return False
+    if saved.status_code >= 400:
+        st.error(error_detail(saved, "Could not save the draft."))
+        return False
+    return True
+
+
+def send_round(document_id: str, with_questions: bool) -> None:
+    try:
+        sent = requests.post(f"{API_URL}/api/rfps/{document_id}/workshop-rounds/send",
+                             json={"with_questions": with_questions}, timeout=60)
+    except requests.RequestException as error:
+        st.error(f"Could not start the round: {error}")
+        return
+    if sent.status_code >= 400:
+        st.error(error_detail(sent, "Could not start the round."))
+        return
+    result = sent.json()
+    st.session_state[f"rounds-note-{document_id}"] = (
+        f"Round {result['round']} questions confirmed ({result['added']}). They are in the proposal's \u201cOpen "
+        "clarifications\u201d annexure (draft the proposal again if you edited them after drafting it). After the "
+        f"workshop, add its transcript in step 1 as round {result['round']}.")
+    st.rerun()
+
+
 st.set_page_config(page_title="RFP Intake | Odoo Consulting", page_icon="\U0001f4c4", layout="wide")
 st.markdown(
     """
@@ -2173,10 +2583,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.markdown('<p class="eyebrow">RFP WORKSPACE / INTAKE</p>', unsafe_allow_html=True)
-st.title("Start with the source.")
-st.write("Upload a PDF or DOCX RFP. The API validates it, extracts text and references, then saves it to PostgreSQL.")
-
 LLM_NAME, LLM_KEY = "the AI provider", "the AI provider's API key"
 try:
     health = requests.get(f"{API_URL}/health", timeout=3)
@@ -2188,14 +2594,8 @@ except requests.RequestException:
     st.error("The RFP API is unavailable. Check that all Compose services are running.")
     st.stop()
 
-uploaded_file = st.file_uploader(
-    "Upload your RFP",
-    type=["pdf", "docx"],
-    help=f"PDF or DOCX, up to {MAX_FILE_MB} MB.",
-)
-st.caption(f"PDF or DOCX \u00b7 Up to {MAX_FILE_MB} MB")
 
-if uploaded_file is not None:
+def upload_rfp(uploaded_file) -> None:
     try:
         with st.spinner("Validating and extracting document\u2026"):
             response = requests.post(
@@ -2205,86 +2605,104 @@ if uploaded_file is not None:
             )
         if response.status_code >= 400:
             st.error(error_detail(response, "The RFP could not be processed."))
-            st.stop()
+            return
         uploaded_record = response.json()
         st.session_state["active_rfp_id"] = uploaded_record["id"]
         if uploaded_record["created"]:
-            st.success(f"Saved new RFP \u00b7 Document ID {uploaded_record['id']} \u00b7 {uploaded_record['original_name']}")
+            st.success(f"Saved new RFP \u00b7 {uploaded_record['original_name']}")
         elif uploaded_record.get("restored_original"):
-            st.success(
-                "Restored the missing original file and reused its existing RFP record \u00b7 "
-                f"Document ID {uploaded_record['id']} \u00b7 {uploaded_record['original_name']}"
-            )
+            st.success(f"Restored the missing original file of {uploaded_record['original_name']}.")
         else:
-            st.info(
-                "This exact file was already uploaded. Reusing its existing RFP record \u00b7 "
-                f"Document ID {uploaded_record['id']} \u00b7 {uploaded_record['original_name']}"
-            )
+            st.info(f"This exact file was already uploaded: opened {uploaded_record['original_name']}.")
     except requests.Timeout:
         st.error("RFP processing took too long. Try again or upload a smaller file.")
     except requests.RequestException as error:
         st.error(f"Could not reach the RFP API: {error}")
 
-try:
-    list_response = requests.get(f"{API_URL}/api/rfps", timeout=10)
-    list_response.raise_for_status()
-    saved_documents = list_response.json()
-except requests.RequestException as error:
-    st.error(f"Could not load saved RFPs: {error}")
-    saved_documents = []
 
-st.divider()
-st.subheader("Saved RFPs")
-if not saved_documents:
-    st.caption("Uploaded documents will appear here after extraction.")
-else:
-    document_by_label = {
-        f"{item['original_name']} \u00b7 {item['uploaded_at'][:10]} \u00b7 {item['id'][:8]}": item["id"]
-        for item in saved_documents
-    }
-    default_id = st.session_state.get("active_rfp_id")
-    labels = list(document_by_label)
-    default_index = next(
-        (index for index, label in enumerate(labels) if document_by_label[label] == default_id), 0
-    )
-    selected_label = st.selectbox("Open a saved RFP", labels, index=default_index)
-    selected_id = document_by_label[selected_label]
-    try:
-        detail_response = requests.get(f"{API_URL}/api/rfps/{selected_id}", timeout=10)
-        detail_response.raise_for_status()
-        record = detail_response.json()
-        with st.expander("View extracted content and references", expanded=False):
-            st.caption(f"{len(record['extracted_text']):,} characters")
-            st.download_button(
-                "Download extracted text",
-                data=record["extracted_text"],
-                file_name=f"{record['original_name'].rsplit('.', 1)[0]}_extracted.txt",
-                mime="text/plain",
-                key=f"download-text-{selected_id}",
-            )
-            for section in record["sections"]:
-                if section["text"].strip():
-                    st.markdown(
-                        f"<p class='source-ref'>{escape_html(section['reference'])}</p>",
-                        unsafe_allow_html=True,
-                    )
-                    st.write(section["text"])
-        original_response = requests.get(
-            f"{API_URL}/api/rfps/{selected_id}/original", timeout=(5, 60)
+def render_source(record: dict, selected_id: str) -> None:
+    with st.expander("View extracted content and references", expanded=False):
+        st.caption(f"{len(record['extracted_text']):,} characters")
+        st.download_button(
+            "Download extracted text",
+            data=record["extracted_text"],
+            file_name=f"{record['original_name'].rsplit('.', 1)[0]}_extracted.txt",
+            mime="text/plain",
+            key=f"download-text-{selected_id}",
         )
+        for section in record["sections"]:
+            if section["text"].strip():
+                st.markdown(f"<p class='source-ref'>{escape_html(section['reference'])}</p>", unsafe_allow_html=True)
+                st.write(section["text"])
+        original_response = requests.get(f"{API_URL}/api/rfps/{selected_id}/original", timeout=(5, 60))
         original_response.raise_for_status()
         st.download_button(
             "Download original RFP",
             data=original_response.content,
             file_name=record["original_name"],
-            mime="application/pdf" if record["extension"] == "pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            mime="application/pdf" if record["extension"] == "pdf" else DOCX_MIME,
             key=f"download-original-{selected_id}",
         )
-        render_requirement_review(selected_id, groq_configured)
-    except requests.RequestException as error:
-        st.error(f"Could not load this RFP record: {error}")
 
-st.markdown(
-    '<p class="privacy">Original files are stored under data/uploads; extracted text and review records are in PostgreSQL.</p>',
-    unsafe_allow_html=True,
-)
+
+with st.sidebar:
+    st.markdown('<p class="eyebrow">RFP WORKSPACE</p>', unsafe_allow_html=True)
+    try:
+        listed_rfps = requests.get(f"{API_URL}/api/rfps", timeout=10)
+        listed_rfps.raise_for_status()
+        saved_documents = listed_rfps.json()
+    except requests.RequestException as error:
+        st.error(f"Could not load saved RFPs: {error}")
+        saved_documents = []
+    with st.expander("Upload a new RFP", expanded=not saved_documents):
+        uploaded_file = st.file_uploader("PDF or DOCX", type=["pdf", "docx"],
+                                         help=f"PDF or DOCX, up to {MAX_FILE_MB} MB.")
+        if uploaded_file is not None and st.session_state.get("uploaded-rfp") != uploaded_file.file_id:
+            st.session_state["uploaded-rfp"] = uploaded_file.file_id
+            upload_rfp(uploaded_file)
+            saved_documents = requests.get(f"{API_URL}/api/rfps", timeout=10).json()
+    selected_id = None
+    if saved_documents:
+        document_by_label = {f"{item['original_name']} \u00b7 {item['uploaded_at'][:10]}": item["id"]
+                             for item in saved_documents}
+        labels = list(document_by_label)
+        default_id = st.session_state.get("active_rfp_id")
+        default_index = next((index for index, label in enumerate(labels)
+                              if document_by_label[label] == default_id), 0)
+        selected_id = document_by_label[st.selectbox("Open a saved RFP", labels, index=default_index)]
+        st.session_state["active_rfp_id"] = selected_id
+    st.markdown(
+        '<p class="privacy">Original files are stored under data/uploads; extracted text and review records are in '
+        'PostgreSQL. Only masked text is sent to the AI provider.</p>',
+        unsafe_allow_html=True,
+    )
+
+if not selected_id:
+    st.title("Start with the source.")
+    st.write("Upload a PDF or DOCX RFP in the sidebar. The app extracts its text and references and saves it.")
+    st.stop()
+
+try:
+    detail_response = requests.get(f"{API_URL}/api/rfps/{selected_id}", timeout=10)
+    detail_response.raise_for_status()
+    record = detail_response.json()
+except requests.RequestException as error:
+    st.error(f"Could not load this RFP record: {error}")
+    st.stop()
+
+st.markdown('<p class="eyebrow">RFP WORKSPACE</p>', unsafe_allow_html=True)
+st.title(record["original_name"].rsplit(".", 1)[0])
+PHASES = ["Phase 1 \u00b7 RFP to proposal", "Phase 2 \u00b7 Workshops after the deal is signed"]
+phase_tabs = st.tabs(PHASES, key=f"phase-{selected_id}", on_change="rerun")
+try:
+    with phase_tabs[0]:
+        if phase_tabs[0].open is not False:
+            st.caption("Before the deal: read the RFP, check each requirement against Odoo, estimate it and draft "
+                       "the proposal with the questions for the client. Work through steps 1 to 6 from top to bottom.")
+            render_source(record, selected_id)
+            render_requirement_review(selected_id, groq_configured)
+    with phase_tabs[1]:
+        if phase_tabs[1].open:
+            render_phase2(selected_id)
+except requests.RequestException as error:
+    st.error(f"Could not load this RFP record: {error}")
